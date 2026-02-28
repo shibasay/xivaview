@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+  import { invoke } from "@tauri-apps/api/core";
   import { createVirtualizer } from '@tanstack/svelte-virtual';
+  import ThumbnailItem from "./ThumbnailItem.svelte";
 
   export let path: string;
   import { createEventDispatcher } from 'svelte';
@@ -33,6 +34,8 @@
     errorStr = "";
     images = [];
     try {
+      // get_images now instantly returns the list of file paths without
+      // generating any thumbnails, making directory switching extremely fast.
       images = await invoke("get_images", { path });
     } catch (e) {
       errorStr = String(e);
@@ -49,8 +52,8 @@
     overscan: 2,
   });
 
-  function selectImage(imgPath: string) {
-    dispatch('select', { path: imgPath });
+  function selectImage(event: CustomEvent<{ path: string }>) {
+    dispatch('select', { path: event.detail.path });
   }
 
   // Handle ResizeObserver for dynamic column counts
@@ -79,7 +82,7 @@
     <div 
       style="height: {$virtualizer.getTotalSize()}px; width: 100%; position: relative;"
     >
-      {#each $virtualizer.getVirtualItems() as row}
+      {#each $virtualizer.getVirtualItems() as row (row.index)}
         <div
           class="row"
           style="
@@ -99,16 +102,11 @@
             {@const itemIndex = row.index * columns + colIndex}
             {#if itemIndex < images.length}
               {@const img = images[itemIndex]}
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="thumbnail-item" on:click={() => selectImage(img.path)}>
-                {#if img.thumbnail_base64}
-                  <img src={img.thumbnail_base64} alt={img.name} loading="lazy" />
-                {:else}
-                  <div class="no-thumb">🖼️</div>
-                {/if}
-                <div class="title" title={img.name}>{img.name}</div>
-              </div>
+              <!-- ThumbnailItem handles its own image loading when mounted -->
+              <ThumbnailItem 
+                {img} 
+                on:select={selectImage} 
+              />
             {/if}
           {/each}
         </div>

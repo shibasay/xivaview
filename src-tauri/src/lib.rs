@@ -97,27 +97,11 @@ fn get_images(path: String) -> Result<Vec<ImageEntry>, String> {
                     if let Some(ext) = path_buf.extension().and_then(|e| e.to_str()) {
                         let ext_lower = ext.to_lowercase();
                         if matches!(ext_lower.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp") {
-                            
-                            let mut base64_str = None;
-                            
-                            // Attempt to generate a thumbnail
-                            if let Ok(img) = image::open(&path_buf) {
-                                // Resize to a max 150x150 thumbnail, preserving aspect ratio
-                                let thumbnail = img.thumbnail(150, 150);
-                                
-                                // Write to a memory buffer as JPEG
-                                let mut buf = Cursor::new(Vec::new());
-                                if thumbnail.write_to(&mut buf, image::ImageFormat::Jpeg).is_ok() {
-                                    // Encode the buffer to base64
-                                    let b64 = general_purpose::STANDARD.encode(buf.into_inner());
-                                    base64_str = Some(format!("data:image/jpeg;base64,{}", b64));
-                                }
-                            }
-
+                            // Instant return, no loading
                             entries.push(ImageEntry {
                                 name: entry.file_name().to_string_lossy().into_owned(),
                                 path: path_buf.to_string_lossy().into_owned(),
-                                thumbnail_base64: base64_str,
+                                thumbnail_base64: None,
                             });
                         }
                     }
@@ -129,6 +113,25 @@ fn get_images(path: String) -> Result<Vec<ImageEntry>, String> {
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
     Ok(entries)
+}
+
+#[tauri::command]
+fn get_thumbnail_base64(path: String) -> Result<String, String> {
+    let path_buf = PathBuf::from(&path);
+    if !path_buf.exists() || path_buf.is_dir() {
+        return Err("Invalid image path".to_string());
+    }
+
+    if let Ok(img) = image::open(&path_buf) {
+        let thumbnail = img.thumbnail(150, 150);
+        let mut buf = Cursor::new(Vec::new());
+        if thumbnail.write_to(&mut buf, image::ImageFormat::Jpeg).is_ok() {
+            let b64 = general_purpose::STANDARD.encode(buf.into_inner());
+            return Ok(format!("data:image/jpeg;base64,{}", b64));
+        }
+    }
+    
+    Err("Failed to generate thumbnail".to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -206,7 +209,7 @@ pub fn run() {
       Ok(())
     })
     .plugin(tauri_plugin_fs::init())
-    .invoke_handler(tauri::generate_handler![read_dir, get_drives, get_images, get_image_info])
+    .invoke_handler(tauri::generate_handler![read_dir, get_drives, get_images, get_thumbnail_base64, get_image_info])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
 }
