@@ -1,0 +1,1 @@
+{ "identifier": "default", "description": "Local filesystem access for thumbnails", "windows": ["main"], "permissions": [ "core:default", "fs:default", { "identifier": "fs:allow-read", "allow": [{ "path": "**" }] } ] }
