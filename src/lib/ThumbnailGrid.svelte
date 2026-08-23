@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { createVirtualizer } from '@tanstack/svelte-virtual';
   import ThumbnailItem from "./ThumbnailItem.svelte";
+  import { clearThumbnailQueue } from "./thumbnailQueue";
 
   export let path: string;
   import { createEventDispatcher } from 'svelte';
@@ -30,6 +31,7 @@
 
   async function loadImages() {
     if (!path) return;
+    clearThumbnailQueue();
     loading = true;
     errorStr = "";
     images = [];
@@ -131,46 +133,5 @@
   
   .error {
     color: #ff6b6b;
-  }
-
-  .thumbnail-item {
-    width: 142px; /* columnWidth (150) - gap (8) */
-    height: 142px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    padding: 4px;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: background 0.1s;
-  }
-
-  .thumbnail-item:hover {
-    background: rgba(255, 255, 255, 0.1);
-  }
-
-  @media (prefers-color-scheme: light) {
-    .thumbnail-item:hover {
-      background: rgba(0, 0, 0, 0.05);
-    }
-  }
-
-  .thumbnail-item img {
-    max-width: 120px;
-    max-height: 100px;
-    object-fit: contain;
-    margin-bottom: 4px;
-    /* subtle shadow for images to lift them off the background */
-    box-shadow: 0 2px 4px rgba(0,0,0,0.2);
-  }
-
-  .title {
-    width: 100%;
-    font-size: 0.75em;
-    text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 </style>

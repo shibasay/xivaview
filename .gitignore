@@ -27,3 +27,7 @@ dist-ssr
 .env
 .env.*
 !.env.example
+
+# Tauri build and generated files
+src-tauri/target/
+src-tauri/gen/schemas/

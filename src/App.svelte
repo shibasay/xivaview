@@ -5,8 +5,13 @@
   import ThumbnailGrid from "./lib/ThumbnailGrid.svelte";
   import PreviewPane from "./lib/PreviewPane.svelte";
 
-  let leftPaneWidth = 250;
+  let windowWidth = 1024;
+  let leftPaneWidth = 220;
   let rightPaneWidth = 300;
+
+  const MIN_LEFT = 150;
+  const MIN_RIGHT = 180;
+  const MIN_CENTER = 200;
 
   let isDraggingLeft = false;
   let isDraggingRight = false;
@@ -16,6 +21,21 @@
   
   let selectedFolderPath = "";
   let selectedImagePath = "";
+
+  // Automatically clamp pane widths whenever window is resized
+  $: if (windowWidth) {
+    const available = windowWidth - 8; // account for resizers (4px * 2)
+    if (leftPaneWidth + rightPaneWidth + MIN_CENTER > available) {
+      // Proportionally or safely shrink panes to fit
+      const excess = (leftPaneWidth + rightPaneWidth + MIN_CENTER) - available;
+      // Shrink right first, then left
+      rightPaneWidth = Math.max(MIN_RIGHT, rightPaneWidth - excess);
+      const remainingExcess = (leftPaneWidth + rightPaneWidth + MIN_CENTER) - available;
+      if (remainingExcess > 0) {
+        leftPaneWidth = Math.max(MIN_LEFT, leftPaneWidth - remainingExcess);
+      }
+    }
+  }
 
   onMount(async () => {
     try {
@@ -28,9 +48,11 @@
 
   function onMouseMove(e: MouseEvent) {
     if (isDraggingLeft) {
-      leftPaneWidth = Math.max(150, Math.min(e.clientX, window.innerWidth - rightPaneWidth - 100));
+      const maxLeft = Math.max(MIN_LEFT, windowWidth - rightPaneWidth - MIN_CENTER - 8);
+      leftPaneWidth = Math.max(MIN_LEFT, Math.min(e.clientX, maxLeft));
     } else if (isDraggingRight) {
-      rightPaneWidth = Math.max(200, Math.min(window.innerWidth - e.clientX, window.innerWidth - leftPaneWidth - 100));
+      const maxRight = Math.max(MIN_RIGHT, windowWidth - leftPaneWidth - MIN_CENTER - 8);
+      rightPaneWidth = Math.max(MIN_RIGHT, Math.min(windowWidth - e.clientX, maxRight));
     }
   }
 
@@ -49,7 +71,7 @@
   }
 </script>
 
-<svelte:window on:mousemove={onMouseMove} on:mouseup={onMouseUp} />
+<svelte:window bind:innerWidth={windowWidth} on:mousemove={onMouseMove} on:mouseup={onMouseUp} />
 
 <main>
   <div class="layout">
@@ -71,7 +93,7 @@
     </div>
     
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="resizer" on:mousedown={() => isDraggingLeft = true} />
+    <div class="resizer" on:mousedown={() => isDraggingLeft = true}></div>
 
     <div class="pane center-pane">
       <div class="pane-header">Thumbnails</div>
@@ -88,7 +110,7 @@
     </div>
 
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="resizer" on:mousedown={() => isDraggingRight = true} />
+    <div class="resizer" on:mousedown={() => isDraggingRight = true}></div>
 
     <div class="pane right-pane" style="width: {rightPaneWidth}px">
       <div class="pane-header">Preview & Info</div>
@@ -101,32 +123,35 @@
 
 <style>
   :global(body) {
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
-    /* Make the whole app background transparent to show Mica */
-    background: transparent;
+    background: #1e1e1e;
+    color: #ffffff;
   }
 
   main {
-    width: 100vw;
-    height: 100vh;
+    width: 100%;
+    height: 100%;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
   }
 
   .layout {
     display: flex;
     flex: 1;
+    width: 100%;
     height: 100%;
-    /* Slight semi-transparent background to make text readable over Mica */
-    background: rgba(30, 30, 30, 0.4); 
+    overflow: hidden;
+    background: rgba(30, 30, 30, 0.85); 
   }
 
   /* Global light mode override for the pane background */
   @media (prefers-color-scheme: light) {
+    :global(body) {
+      background: #f5f5f5;
+      color: #1a1a1a;
+    }
     .layout {
-      background: rgba(255, 255, 255, 0.4);
+      background: rgba(245, 245, 245, 0.85);
     }
   }
 
@@ -137,18 +162,18 @@
   }
 
   .left-pane {
-    width: 250px;
+    flex-shrink: 0;
     min-width: 150px;
   }
 
   .center-pane {
     flex: 1;
-    min-width: 300px;
+    min-width: 0;
   }
 
   .right-pane {
-    width: 300px;
-    min-width: 200px;
+    flex-shrink: 0;
+    min-width: 180px;
   }
 
   .pane-header {
@@ -160,6 +185,9 @@
     background: rgba(0, 0, 0, 0.2);
     border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     user-select: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   @media (prefers-color-scheme: light) {
@@ -178,6 +206,7 @@
   /* Simple styling for the resizers between panes */
   .resizer {
     width: 4px;
+    flex-shrink: 0;
     background: rgba(128, 128, 128, 0.2);
     cursor: col-resize;
     transition: background 0.2s;

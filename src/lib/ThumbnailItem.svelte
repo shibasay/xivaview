@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount, createEventDispatcher } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
+  import { onMount, onDestroy, createEventDispatcher } from "svelte";
+  import { requestThumbnail } from "./thumbnailQueue";
 
   export let img: { name: string; path: string; thumbnail_base64?: string };
   
@@ -9,17 +9,28 @@
   let base64 = img.thumbnail_base64 || "";
   let loading = !base64;
   let error = false;
+  let cancelFn: (() => void) | null = null;
 
-  onMount(async () => {
+  onMount(() => {
     if (!base64) {
-      try {
-        base64 = await invoke("get_thumbnail_base64", { path: img.path });
-      } catch (e) {
-        console.error("Failed to load thumbnail for", img.path, e);
-        error = true;
-      } finally {
-        loading = false;
-      }
+      cancelFn = requestThumbnail(
+        img.path,
+        (result) => {
+          base64 = result;
+          loading = false;
+        },
+        (err) => {
+          console.error("Failed to load thumbnail for", img.path, err);
+          error = true;
+          loading = false;
+        }
+      );
+    }
+  });
+
+  onDestroy(() => {
+    if (cancelFn) {
+      cancelFn();
     }
   });
 

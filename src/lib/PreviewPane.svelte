@@ -1,20 +1,40 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 
   export let selectedImagePath: string = "";
 
   type ImageInfo = {
     path: string;
-    full_image_base64?: string;
     exif_data: Record<string, string>;
   };
 
   let info: ImageInfo | null = null;
   let loading = false;
   let errorStr = "";
+  let currentSrc = "";
+  let imageError = false;
 
   $: if (selectedImagePath) {
+    currentSrc = convertFileSrc(selectedImagePath);
+    imageError = false;
     loadImageInfo();
+  } else {
+    currentSrc = "";
+    info = null;
+  }
+
+  async function handleImageError() {
+    // If convertFileSrc failed (e.g. protocol restriction), fallback to raw base64
+    if (selectedImagePath && !currentSrc.startsWith("data:")) {
+      try {
+        currentSrc = await invoke<string>("get_raw_image_base64", { path: selectedImagePath });
+      } catch (e) {
+        console.error("Failed to load raw image fallback:", e);
+        imageError = true;
+      }
+    } else {
+      imageError = true;
+    }
   }
 
   async function loadImageInfo() {
@@ -41,16 +61,12 @@
 </script>
 
 <div class="preview-container">
-  {#if loading}
-    <div class="message">Loading preview...</div>
-  {:else if errorStr}
-    <div class="message error">{errorStr}</div>
-  {:else if !selectedImagePath}
+  {#if !selectedImagePath}
     <div class="message">Select an image to view details.</div>
-  {:else if info}
+  {:else}
     <div class="image-wrapper">
-      {#if info.full_image_base64}
-        <img src={info.full_image_base64} alt="Preview" />
+      {#if currentSrc && !imageError}
+        <img src={currentSrc} alt="Preview" on:error={handleImageError} />
       {:else}
         <div class="no-preview">No preview available</div>
       {/if}
@@ -58,21 +74,27 @@
     
     <div class="exif-wrapper">
       <h3>Metadata</h3>
-      <div class="exif-grid">
-        <div class="exif-row">
-          <span class="exif-key">Path</span>
-          <span class="exif-value path-value" title={info.path}>{info.path}</span>
-        </div>
-        {#each formatExif(info.exif_data) as { key, value }}
+      {#if loading}
+        <div class="message">Loading info...</div>
+      {:else if errorStr}
+        <div class="message error">{errorStr}</div>
+      {:else if info}
+        <div class="exif-grid">
           <div class="exif-row">
-            <span class="exif-key">{key}</span>
-            <span class="exif-value" title={value}>{value}</span>
+            <span class="exif-key">Path</span>
+            <span class="exif-value path-value" title={info.path}>{info.path}</span>
           </div>
-        {/each}
-        {#if Object.keys(info.exif_data).length === 0}
-          <div class="message">No EXIF data found.</div>
-        {/if}
-      </div>
+          {#each formatExif(info.exif_data) as { key, value }}
+            <div class="exif-row">
+              <span class="exif-key">{key}</span>
+              <span class="exif-value" title={value}>{value}</span>
+            </div>
+          {/each}
+          {#if Object.keys(info.exif_data).length === 0}
+            <div class="message">No EXIF data found.</div>
+          {/if}
+        </div>
+      {/if}
     </div>
   {/if}
 </div>

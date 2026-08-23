@@ -1,12 +1,11 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import TreeNode from "./TreeNode.svelte";
+  import { createEventDispatcher } from 'svelte';
 
   export let name: string;
   export let path: string;
-  export let isDir: bool;
-  // This event could be dispatched when a folder is selected to show thumbnails
-  import { createEventDispatcher } from 'svelte';
+  export let isDir: boolean;
+
   const dispatch = createEventDispatcher();
 
   let expanded = false;
@@ -41,6 +40,8 @@
 </script>
 
 <div class="node">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="node-content" class:expanded on:click={select}>
     {#if isDir}
       <button class="expander" on:click|stopPropagation={toggle}>
@@ -62,7 +63,7 @@
         <div class="empty">(Empty)</div>
       {:else}
         {#each children as child}
-          <TreeNode 
+          <svelte:self 
             name={child.name} 
             path={child.path} 
             isDir={child.is_dir} 
