@@ -31,6 +31,8 @@ pub enum FolderTreeAction {
     ToggleFavorite(PathBuf),
     /// Reload the cached child listing of `path`.
     Refresh(PathBuf),
+    /// Set `path` as the destination folder for the `Insert` quick-copy key.
+    SetQuickCopyDir(PathBuf),
 }
 
 /// Holds the state of the left-hand folder tree.
@@ -310,7 +312,7 @@ fn render_drive_node(
                 drive.path.clone(),
             )));
         }
-        attach_context_menu(response, actions, path);
+        attach_context_menu(response, actions, path, true);
     });
 
     if state.expanded.contains(path) {
@@ -392,7 +394,7 @@ fn render_node(
         if response.clicked() {
             actions.push(FolderTreeAction::Navigate(location_for_path(path)));
         }
-        attach_context_menu(response, actions, path);
+        attach_context_menu(response, actions, path, !entry.is_archive);
     });
 
     if !entry.is_archive && state.expanded.contains(path) {
@@ -411,6 +413,7 @@ fn attach_context_menu(
     response: egui::Response,
     actions: &mut Vec<FolderTreeAction>,
     path: &Path,
+    is_folder: bool,
 ) {
     response.context_menu(|ui| {
         if ui.button("再読み込み").clicked() {
@@ -419,6 +422,10 @@ fn attach_context_menu(
         }
         if ui.button("お気に入り登録 / 解除").clicked() {
             actions.push(FolderTreeAction::ToggleFavorite(path.to_path_buf()));
+            ui.close_menu();
+        }
+        if is_folder && ui.button("Insert コピー先に設定").clicked() {
+            actions.push(FolderTreeAction::SetQuickCopyDir(path.to_path_buf()));
             ui.close_menu();
         }
     });

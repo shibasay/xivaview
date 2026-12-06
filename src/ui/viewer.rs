@@ -38,6 +38,8 @@ pub struct ViewerState {
     pub anim_last_advance: Instant,
     /// Source that `zoom`/`pan`/`rotation_quarters` belong to.
     pub current_source: Option<EntrySource>,
+    /// Transient feedback banner shown inside the viewer (message + creation time).
+    pub toast: Option<(String, Instant)>,
 }
 
 impl Default for ViewerState {
@@ -52,6 +54,7 @@ impl Default for ViewerState {
             anim_frame_idx: 0,
             anim_last_advance: Instant::now(),
             current_source: None,
+            toast: None,
         }
     }
 }
@@ -91,6 +94,11 @@ impl ViewerState {
         self.fit_mode = false;
         self.zoom = actual_scale.clamp(0.05, 32.0);
         self.pan = egui::Vec2::ZERO;
+    }
+
+    /// Shows a brief on-canvas toast banner (e.g. after `Insert` quick copy).
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
     }
 
     /// Applies a multiplicative zoom step while keeping `anchor` (or the centre
@@ -133,6 +141,8 @@ pub enum ViewerAction {
     PopOutDetached,
     /// Request deletion (`RecycleBin` by default, `Permanent` on `Shift`) of the current image.
     DeleteCurrent { permanent: bool },
+    /// Quick-copy current image to the pre-configured `Insert` folder.
+    QuickCopyCurrent,
 }
 
 /// Presentation options for the viewer chrome.
@@ -467,6 +477,7 @@ pub fn render_viewer(
             exif_k,
             f11_k,
             del_k,
+            insert_k,
             shift_held,
             hover_pos,
         ) = ctx.input(|i| {
@@ -482,6 +493,7 @@ pub fn render_viewer(
                 i.key_pressed(egui::Key::I),
                 i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Insert),
                 i.modifiers.shift,
                 i.pointer.hover_pos(),
             )
@@ -526,6 +538,9 @@ pub fn render_viewer(
             actions.push(ViewerAction::DeleteCurrent {
                 permanent: shift_held,
             });
+        }
+        if insert_k && entry.is_some() {
+            actions.push(ViewerAction::QuickCopyCurrent);
         }
     }
 
@@ -713,6 +728,43 @@ pub fn render_viewer(
             );
             y += line_height;
         }
+    }
+
+    // ── Transient quick-copy toast banner ───────────────────────────────────
+    let mut clear_toast = false;
+    if let Some((msg, ts)) = state.toast.as_ref() {
+        if ts.elapsed() < Duration::from_secs(2) {
+            let toast_w = (msg.chars().count() as f32 * 9.0 + 28.0)
+                .clamp(220.0, (canvas_rect.width() - 24.0).max(220.0));
+            let toast_rect = egui::Rect::from_center_size(
+                egui::pos2(canvas_rect.center().x, canvas_rect.min.y + 22.0),
+                egui::vec2(toast_w, 28.0),
+            );
+            painter.rect_filled(
+                toast_rect,
+                egui::CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(18, 92, 54, 230),
+            );
+            painter.rect_stroke(
+                toast_rect,
+                egui::CornerRadius::same(6),
+                egui::Stroke::new(1.0, Color32::from_rgb(70, 195, 130)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                toast_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            clear_toast = true;
+        }
+    }
+    if clear_toast {
+        state.toast = None;
     }
 
     actions

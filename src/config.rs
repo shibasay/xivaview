@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub favorites: Vec<PathBuf>,
     /// Most recently visited folders (newest first).
     pub recent_folders: Vec<PathBuf>,
+    /// Pre-configured destination folder for the `Insert` quick-copy key.
+    pub quick_copy_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -65,6 +67,7 @@ impl Default for AppConfig {
             last_folder: None,
             favorites: Vec::new(),
             recent_folders: Vec::new(),
+            quick_copy_dir: None,
         }
     }
 }
@@ -173,6 +176,7 @@ mod tests {
             last_folder: Some(PathBuf::from("C:\\Pictures")),
             favorites: vec![PathBuf::from("C:\\Pictures"), PathBuf::from("D:\\Work")],
             recent_folders: vec![PathBuf::from("C:\\Pictures")],
+            quick_copy_dir: Some(PathBuf::from("D:\\Selected")),
         };
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
@@ -191,6 +195,7 @@ mod tests {
         assert_eq!(parsed.last_folder, cfg.last_folder);
         assert_eq!(parsed.favorites, cfg.favorites);
         assert_eq!(parsed.recent_folders, cfg.recent_folders);
+        assert_eq!(parsed.quick_copy_dir, cfg.quick_copy_dir);
     }
 
     #[test]

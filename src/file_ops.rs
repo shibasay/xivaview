@@ -207,6 +207,24 @@ pub fn copy_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> 
     Ok(dst)
 }
 
+/// Writes `bytes` into `dest_dir` under a non-colliding filename derived from
+/// `filename` (stripping any archive inner folder prefixes).
+pub fn copy_bytes_to_dir(bytes: &[u8], filename: &str, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !dest_dir.is_dir() {
+        return Err(format!("コピー先フォルダが存在しません: {}", dest_dir.display()));
+    }
+
+    let leaf = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("image");
+
+    let dst = unique_dest_path(dest_dir, leaf);
+    std::fs::write(&dst, bytes).map_err(|e| format!("コピーに失敗しました: {}", e))?;
+    Ok(dst)
+}
+
 /// Moves `src` into `dest_dir`, falling back to copy + remove across volumes.
 pub fn move_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     if !src.is_file() {
@@ -471,5 +489,21 @@ mod tests {
 
         let missing = dir.join("none.txt");
         assert!(permanently_delete_file(&missing).is_err());
+    }
+
+    #[test]
+    fn copy_bytes_to_dir_strips_nested_prefix_and_avoids_overwrites() {
+        let g = TempDirGuard::new("copy_bytes");
+        let dir = g.root();
+
+        let dst1 =
+            copy_bytes_to_dir(b"hello", "nested/folder/shot.png", dir).expect("書き出し失敗");
+        assert_eq!(dst1.file_name().unwrap(), "shot.png");
+        assert_eq!(fs::read(&dst1).unwrap(), b"hello");
+
+        let dst2 =
+            copy_bytes_to_dir(b"world", "nested/folder/shot.png", dir).expect("重複回避失敗");
+        assert_eq!(dst2.file_name().unwrap(), "shot (1).png");
+        assert_eq!(fs::read(&dst2).unwrap(), b"world");
     }
 }

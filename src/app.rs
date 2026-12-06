@@ -4,11 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::archive::list_archive_media;
+use crate::archive::{list_archive_media, read_archive_entry_bytes};
 use crate::config::{save_config, AppConfig};
 use crate::file_ops::{
-    copy_file_to_dir, move_file_to_dir, move_to_recycle_bin, permanently_delete_file,
-    pick_destination_folder, rename_file, ClipboardOp, DeleteMode, FileClipboard,
+    copy_bytes_to_dir, copy_file_to_dir, move_file_to_dir, move_to_recycle_bin,
+    permanently_delete_file, pick_destination_folder, rename_file, ClipboardOp, DeleteMode,
+    FileClipboard,
 };
 use crate::fs_win::{
     get_logical_drives, list_folder_media, open_with_default_app, reveal_in_explorer,
@@ -16,14 +17,16 @@ use crate::fs_win::{
 use crate::image_manager::{ImageManager, ImageStatus};
 use crate::model::{
     filter_entries, format_file_size, normalize_windows_path, sort_entries, BrowseLocation,
-    MediaEntry, MediaKind,
+    EntrySource, MediaEntry, MediaKind,
 };
 use crate::thumb_manager::ThumbManager;
 use crate::ui::file_dialogs::{
     render_file_dialog, FileDialogAction, FileDialogState, TransferMode,
 };
 use crate::ui::file_list::render_file_list;
-use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
+use crate::ui::folder_tree::{
+    location_for_path, paths_equal_ci, render_folder_tree, FolderTreeAction, FolderTreeState,
+};
 use crate::ui::help_dialog::render_help_dialog;
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
 use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
@@ -408,6 +411,104 @@ impl ViXApp {
         })
     }
 
+    fn set_quick_copy_dir(&mut self, dir: PathBuf) {
+        let normalized = normalize_windows_path(&dir);
+        self.config.quick_copy_dir = Some(normalized.clone());
+        let _ = save_config(&self.config);
+        self.status_message = format!("Insert コピー先を設定しました: {}", normalized.display());
+    }
+
+    fn configure_quick_copy_dir(&mut self) -> Option<PathBuf> {
+        let initial = self
+            .config
+            .quick_copy_dir
+            .as_deref()
+            .filter(|p| p.is_dir())
+            .or_else(|| self.current_location.as_ref().map(|l| l.path()));
+        let chosen = pick_destination_folder(initial, "Insert キーのコピー先フォルダを選択")?;
+        self.set_quick_copy_dir(chosen.clone());
+        Some(chosen)
+    }
+
+    fn quick_copy_entry(&mut self, entry: &MediaEntry, target_viewer: Option<bool>) {
+        if entry.kind != MediaKind::Image {
+            let msg = "画像ファイルのみ Insert キーでコピーできます".to_string();
+            self.status_message = msg.clone();
+            match target_viewer {
+                Some(false) => self.main_viewer_state.show_toast(msg),
+                Some(true) => self.detached_viewer_state.show_toast(msg),
+                None => {}
+            }
+            return;
+        }
+
+        let dest_dir = match self.config.quick_copy_dir.as_ref().filter(|p| p.is_dir()) {
+            Some(dir) => dir.clone(),
+            None => match self.configure_quick_copy_dir() {
+                Some(dir) => dir,
+                None => {
+                    let msg = "Insert コピー先が未設定です".to_string();
+                    self.status_message = msg.clone();
+                    match target_viewer {
+                        Some(false) => self.main_viewer_state.show_toast(msg),
+                        Some(true) => self.detached_viewer_state.show_toast(msg),
+                        None => {}
+                    }
+                    return;
+                }
+            },
+        };
+
+        let result = match &entry.source {
+            EntrySource::File(path) => copy_file_to_dir(path, &dest_dir),
+            EntrySource::ArchiveEntry {
+                archive,
+                inner_path,
+            } => read_archive_entry_bytes(archive, inner_path)
+                .and_then(|bytes| copy_bytes_to_dir(&bytes, &entry.name, &dest_dir)),
+        };
+
+        match result {
+            Ok(dst) => {
+                self.tree_state.invalidate_dir(&dest_dir);
+                if self
+                    .current_location
+                    .as_ref()
+                    .is_some_and(|l| paths_equal_ci(l.path(), &dest_dir))
+                {
+                    let keep_pos = self.selected_filtered_pos;
+                    let keep_source = self.selected_entry().map(|e| e.source.as_file_path().map(Path::to_path_buf));
+                    self.reload_after_file_op(keep_source.flatten().as_deref(), keep_pos);
+                }
+
+                let saved_name = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&entry.name);
+                let folder_name = dest_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| dest_dir.to_str().unwrap_or(""));
+                let msg = format!("Insert コピー: {} → {}", saved_name, folder_name);
+                self.status_message = msg.clone();
+                match target_viewer {
+                    Some(false) => self.main_viewer_state.show_toast(msg),
+                    Some(true) => self.detached_viewer_state.show_toast(msg),
+                    None => {}
+                }
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                match target_viewer {
+                    Some(false) => self.main_viewer_state.show_toast(err),
+                    Some(true) => self.detached_viewer_state.show_toast(err),
+                    None => {}
+                }
+            }
+        }
+    }
+
     fn open_rename_dialog_for_pos(&mut self, pos: usize) {
         let Some(entry) = self.entry_at(pos).cloned() else {
             return;
@@ -731,6 +832,7 @@ impl ViXApp {
             enter,
             backspace,
             del,
+            insert_k,
             f2,
             key_m,
             key_c,
@@ -755,6 +857,7 @@ impl ViXApp {
                 input.key_pressed(egui::Key::Enter),
                 input.key_pressed(egui::Key::Backspace),
                 input.key_pressed(egui::Key::Delete),
+                input.key_pressed(egui::Key::Insert),
                 input.key_pressed(egui::Key::F2),
                 input.key_pressed(egui::Key::M),
                 input.key_pressed(egui::Key::C),
@@ -876,6 +979,11 @@ impl ViXApp {
                     self.open_transfer_dialog_for_pos(TransferMode::Copy, pos);
                 }
             }
+            if insert_k {
+                if let Some(entry) = self.selected_entry().cloned() {
+                    self.quick_copy_entry(&entry, None);
+                }
+            }
         }
     }
 
@@ -960,6 +1068,9 @@ impl ViXApp {
                         self.open_delete_dialog_for_pos(pos, mode);
                     }
                 }
+                ToolbarAction::ConfigureQuickCopyDir => {
+                    self.configure_quick_copy_dir();
+                }
             }
         }
     }
@@ -977,6 +1088,10 @@ impl ViXApp {
                     self.tree_state.invalidate_dir(&path);
                     self.tree_state.ensure_children(&path);
                     self.status_message = format!("再読み込みしました: {}", path.display());
+                    ctx.request_repaint();
+                }
+                FolderTreeAction::SetQuickCopyDir(path) => {
+                    self.set_quick_copy_dir(path);
                     ctx.request_repaint();
                 }
             }
@@ -1127,10 +1242,12 @@ impl ViXApp {
         let can_operate_file = self.can_operate_selected_file();
         let can_paste = self.can_paste_here();
         let clipboard_summary = self.clipboard_summary();
+        let quick_copy_dir = self.config.quick_copy_dir.clone();
         let file_ops_state = ToolbarFileOpsState {
             can_operate_file,
             can_paste,
             clipboard_summary: clipboard_summary.as_deref(),
+            quick_copy_dir: quick_copy_dir.as_deref(),
         };
 
         egui::TopBottomPanel::top("toolbar_panel").show(ctx, |ui| {
@@ -1302,6 +1419,11 @@ impl ViXApp {
                                     DeleteMode::RecycleBin
                                 };
                                 self.open_delete_dialog_for_pos(pos, mode);
+                            }
+                        }
+                        ViewerAction::QuickCopyCurrent => {
+                            if let Some(entry) = entry_copy.as_ref() {
+                                self.quick_copy_entry(entry, Some(false));
                             }
                         }
                     }
@@ -1504,6 +1626,11 @@ impl ViXApp {
                                 ViewerAction::Next => self.detached_goto_next(),
                                 ViewerAction::PopOutDetached => {}
                                 ViewerAction::DeleteCurrent { .. } => {}
+                                ViewerAction::QuickCopyCurrent => {
+                                    if let Some(entry) = entry_copy.as_ref() {
+                                        self.quick_copy_entry(entry, Some(true));
+                                    }
+                                }
                             }
                         }
                     });
