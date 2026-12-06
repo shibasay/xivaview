@@ -25,6 +25,8 @@ pub enum ToolbarAction {
     ToggleFileListPane,
     /// The user toggled the visibility of the right pane.
     ToggleRightPane,
+    /// Open the keyboard shortcut & help overlay (`F1` / `?`).
+    ShowHelp,
     /// Copy selected file to internal clipboard (`Ctrl+C`).
     CopySelected,
     /// Cut (prepare move) selected file to internal clipboard (`Ctrl+X`).
@@ -54,6 +56,7 @@ pub fn render_toolbar(
     sort_key: &mut SortKey,
     sort_order: &mut SortOrder,
     filter_query: &mut String,
+    focus_filter: &mut bool,
     thumb_size: &mut f32,
     show_file_list_pane: &mut bool,
     show_right_pane: &mut bool,
@@ -161,14 +164,16 @@ pub fn render_toolbar(
         ui.separator();
 
         // ---- Filter -------------------------------------------------------
-        if ui
-            .add(
-                egui::TextEdit::singleline(filter_query)
-                    .hint_text("フィルタ...")
-                    .desired_width(130.0),
-            )
-            .changed()
-        {
+        let filter_resp = ui.add(
+            egui::TextEdit::singleline(filter_query)
+                .hint_text("フィルタ... (Ctrl+F)")
+                .desired_width(130.0),
+        );
+        if *focus_filter {
+            filter_resp.request_focus();
+            *focus_filter = false;
+        }
+        if filter_resp.changed() {
             actions.push(ToolbarAction::FilterChanged);
         }
         if ui
@@ -263,6 +268,14 @@ pub fn render_toolbar(
         {
             *show_right_pane = !*show_right_pane;
             actions.push(ToolbarAction::ToggleRightPane);
+        }
+
+        if ui
+            .button("?")
+            .on_hover_text("キーボードショートカット・操作ガイド (F1)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::ShowHelp);
         }
     });
 

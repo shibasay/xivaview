@@ -23,6 +23,7 @@ use crate::ui::file_dialogs::{
 };
 use crate::ui::file_list::render_file_list;
 use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
+use crate::ui::help_dialog::render_help_dialog;
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
 use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
 use crate::ui::toolbar::{render_toolbar, ToolbarAction, ToolbarFileOpsState};
@@ -79,6 +80,12 @@ pub struct ViXApp {
     pub file_dialog: FileDialogState,
     /// Explorer-style in-app clipboard for Copy / Cut -> Paste.
     pub clipboard: Option<FileClipboard>,
+    /// Whether the keyboard shortcut help overlay is currently displayed.
+    pub show_help_dialog: bool,
+    /// One-shot request to focus the toolbar filter input (`Ctrl+F`).
+    pub focus_filter: bool,
+    /// One-shot request to scroll list/grid panes to `selected_filtered_pos`.
+    pub pending_scroll_to_selection: bool,
 }
 
 impl ViXApp {
@@ -121,6 +128,9 @@ impl ViXApp {
             detached_viewer_state: ViewerState::default(),
             file_dialog: FileDialogState::None,
             clipboard: None,
+            show_help_dialog: false,
+            focus_filter: false,
+            pending_scroll_to_selection: false,
         };
 
         if let Some(location) = initial_location {
@@ -693,7 +703,7 @@ impl ViXApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        if self.file_dialog.is_open() || ctx.wants_keyboard_input() {
+        if self.file_dialog.is_open() || self.show_help_dialog || ctx.wants_keyboard_input() {
             return;
         }
 
@@ -705,6 +715,10 @@ impl ViXApp {
             right,
             up,
             down,
+            home,
+            end_k,
+            page_up,
+            page_down,
             esc,
             f5,
             enter,
@@ -715,6 +729,7 @@ impl ViXApp {
             key_c,
             key_x,
             key_v,
+            key_f,
         ) = ctx.input(|input| {
             (
                 input.modifiers.ctrl,
@@ -724,6 +739,10 @@ impl ViXApp {
                 input.key_pressed(egui::Key::ArrowRight),
                 input.key_pressed(egui::Key::ArrowUp),
                 input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::Home),
+                input.key_pressed(egui::Key::End),
+                input.key_pressed(egui::Key::PageUp),
+                input.key_pressed(egui::Key::PageDown),
                 input.key_pressed(egui::Key::Escape),
                 input.key_pressed(egui::Key::F5),
                 input.key_pressed(egui::Key::Enter),
@@ -734,6 +753,7 @@ impl ViXApp {
                 input.key_pressed(egui::Key::C),
                 input.key_pressed(egui::Key::X),
                 input.key_pressed(egui::Key::V),
+                input.key_pressed(egui::Key::F),
             )
         });
 
@@ -778,8 +798,24 @@ impl ViXApp {
         if up && !alt {
             self.move_selection(-(self.last_grid_columns.max(1) as isize));
         }
-        if down && !alt {
+        if down && !alt && !ctrl {
             self.move_selection(self.last_grid_columns.max(1) as isize);
+        }
+        if home && !alt && !ctrl && !self.filtered_indices.is_empty() {
+            self.selected_filtered_pos = Some(0);
+            self.pending_scroll_to_selection = true;
+        }
+        if end_k && !alt && !ctrl && !self.filtered_indices.is_empty() {
+            self.selected_filtered_pos = Some(self.filtered_indices.len() - 1);
+            self.pending_scroll_to_selection = true;
+        }
+        if page_up && !alt && !ctrl {
+            let step = (self.last_grid_columns.max(1) * 4) as isize;
+            self.move_selection(-step);
+        }
+        if page_down && !alt && !ctrl {
+            let step = (self.last_grid_columns.max(1) * 4) as isize;
+            self.move_selection(step);
         }
         if enter {
             if let Some(pos) = self.selected_filtered_pos {
@@ -790,6 +826,9 @@ impl ViXApp {
             self.go_up();
         }
         if ctrl && !alt {
+            if key_f {
+                self.focus_filter = true;
+            }
             if key_c {
                 if let Some(pos) = self.selected_filtered_pos {
                     self.copy_to_clipboard_at(pos, ClipboardOp::Copy);
@@ -846,6 +885,7 @@ impl ViXApp {
             self.selected_filtered_pos = self.filtered_indices.iter().position(|&idx| {
                 self.entries.get(idx).is_some_and(|e| e.source == src)
             });
+            self.pending_scroll_to_selection = true;
         }
     }
 
@@ -859,6 +899,7 @@ impl ViXApp {
         let start = self.selected_filtered_pos.unwrap_or(0) as isize;
         let next = (start + delta).clamp(0, len - 1) as usize;
         self.selected_filtered_pos = Some(next);
+        self.pending_scroll_to_selection = true;
     }
 
     fn handle_toolbar_actions(&mut self, actions: Vec<ToolbarAction>, ctx: &egui::Context) {
@@ -887,6 +928,9 @@ impl ViXApp {
                 ToolbarAction::FilterChanged => self.apply_filter(),
                 ToolbarAction::ToggleFileListPane | ToolbarAction::ToggleRightPane => {
                     ctx.request_repaint();
+                }
+                ToolbarAction::ShowHelp => {
+                    self.show_help_dialog = !self.show_help_dialog;
                 }
                 ToolbarAction::CopySelected => {
                     if let Some(pos) = self.selected_filtered_pos {
@@ -1029,6 +1073,18 @@ impl ViXApp {
     }
 
     fn render_ui(&mut self, ctx: &egui::Context) {
+        if !self.show_help_dialog && !self.file_dialog.is_open() && !ctx.wants_keyboard_input() {
+            let toggle_help = ctx.input(|i| {
+                i.key_pressed(egui::Key::F1)
+                    || i.events
+                        .iter()
+                        .any(|ev| matches!(ev, egui::Event::Text(t) if t == "?"))
+            });
+            if toggle_help {
+                self.show_help_dialog = true;
+            }
+        }
+
         let hide_browser_chrome =
             self.in_window_viewer && self.main_viewer_state.is_fullscreen;
 
@@ -1055,6 +1111,8 @@ impl ViXApp {
         ) {
             self.handle_file_dialog_action(action, ctx);
         }
+
+        render_help_dialog(ctx, &mut self.show_help_dialog);
     }
 
     fn render_toolbar_panel(&mut self, ctx: &egui::Context) {
@@ -1079,6 +1137,7 @@ impl ViXApp {
                 &mut self.config.sort_key,
                 &mut self.config.sort_order,
                 &mut self.filter_query,
+                &mut self.focus_filter,
                 &mut self.config.thumb_size,
                 &mut self.config.show_file_list_pane,
                 &mut self.config.show_right_pane,
@@ -1194,7 +1253,7 @@ impl ViXApp {
                 let chrome = ViewerChromeOptions {
                     is_detached: false,
                     index_display: &index_display,
-                    input_blocked: self.file_dialog.is_open(),
+                    input_blocked: self.file_dialog.is_open() || self.show_help_dialog,
                 };
 
                 let actions = render_viewer(
@@ -1216,6 +1275,7 @@ impl ViXApp {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                             }
                             self.in_window_viewer = false;
+                            self.pending_scroll_to_selection = true;
                         }
                         ViewerAction::Prev => self.goto_prev_image(),
                         ViewerAction::Next => self.goto_next_image(),
@@ -1243,6 +1303,9 @@ impl ViXApp {
     }
 
     fn render_browser_panels(&mut self, ctx: &egui::Context) {
+        let scroll_to_selection = self.pending_scroll_to_selection;
+        self.pending_scroll_to_selection = false;
+
         let tree_resp = egui::SidePanel::left("left_tree_panel")
             .default_width(self.config.left_pane_width)
             .resizable(true)
@@ -1282,6 +1345,7 @@ impl ViXApp {
                         &mut self.config.sort_order,
                         can_paste,
                         cut_path.as_deref(),
+                        scroll_to_selection,
                     );
                     sort_changed = res.sort_changed;
                     list_actions = res.actions;
@@ -1347,6 +1411,7 @@ impl ViXApp {
                 &mut self.thumb_manager,
                 can_paste,
                 cut_path,
+                scroll_to_selection,
             );
             self.handle_grid_actions(actions, ctx);
         });

@@ -101,6 +101,7 @@ pub fn render_file_list(
     sort_order: &mut SortOrder,
     can_paste: bool,
     cut_path: Option<&Path>,
+    scroll_to_selection: bool,
 ) -> FileListResult {
     let avail_w = ui.available_width().max(180.0);
     let show_size = avail_w >= 290.0;
@@ -131,11 +132,35 @@ pub fn render_file_list(
         };
     }
 
+    let total = filtered_indices.len();
     egui::ScrollArea::vertical()
         .id_salt("file_list_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, filtered_indices.len(), |ui, row_range| {
-            for filtered_pos in row_range {
+        .show_viewport(ui, |ui, viewport| {
+            let spacing_y = ui.spacing().item_spacing.y;
+            let row_step = ROW_HEIGHT + spacing_y;
+            ui.set_height((row_step * total as f32 - spacing_y).max(0.0));
+
+            if scroll_to_selection {
+                if let Some(pos) = selected_filtered_pos.filter(|&p| p < total) {
+                    let target_y = ui.max_rect().top() + pos as f32 * row_step;
+                    let target_rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().left(), target_y),
+                        egui::vec2(1.0, ROW_HEIGHT),
+                    );
+                    ui.scroll_to_rect(target_rect, None);
+                }
+            }
+
+            let min_row = ((viewport.min.y / row_step).floor().max(0.0) as usize).min(total);
+            let max_row = ((viewport.max.y / row_step).ceil().max(0.0) as usize + 1).min(total);
+            let y_min = ui.max_rect().top() + min_row as f32 * row_step;
+            let y_max = ui.max_rect().top() + max_row as f32 * row_step;
+            let area_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area_rect), |ui| {
+                ui.skip_ahead_auto_ids(min_row);
+                for filtered_pos in min_row..max_row {
                 let row_width = ui.available_width().max(avail_w);
                 let Some(entry) = filtered_indices
                     .get(filtered_pos)
@@ -332,6 +357,7 @@ pub fn render_file_list(
                     }
                 });
             }
+            });
         });
 
     FileListResult {

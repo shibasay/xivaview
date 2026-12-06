@@ -3,6 +3,7 @@
 pub mod file_dialogs;
 pub mod file_list;
 pub mod folder_tree;
+pub mod help_dialog;
 pub mod preview_pane;
 pub mod thumb_grid;
 pub mod toolbar;

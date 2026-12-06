@@ -1,6 +1,6 @@
 [package]
 name = "vixmodoki"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 description = "Lightweight native Windows image browser and viewer (ViX-inspired)"
 

@@ -70,6 +70,7 @@ pub fn fit_rect(bounds: egui::Rect, tex_size: egui::Vec2) -> egui::Rect {
 
 /// Renders the virtualized thumbnail grid and returns every action triggered by
 /// the user.
+#[allow(clippy::too_many_arguments)]
 pub fn render_thumb_grid(
     ui: &mut egui::Ui,
     entries: &[MediaEntry],
@@ -79,6 +80,7 @@ pub fn render_thumb_grid(
     thumb_manager: &mut ThumbManager,
     can_paste: bool,
     cut_path: Option<&Path>,
+    scroll_to_selection: bool,
 ) -> Vec<GridAction> {
     let mut actions: Vec<GridAction> = Vec::new();
 
@@ -93,49 +95,79 @@ pub fn render_thumb_grid(
     let num_rows = filtered_indices.len().div_ceil(columns);
     let row_height = thumb_size + 32.0;
 
-    let mut overscan_row_to_prefetch: Option<usize> = None;
+    let mut overscan_prev_row: Option<usize> = None;
+    let mut overscan_next_row: Option<usize> = None;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(ui, row_height, num_rows, |ui, row_range| {
-            if row_range.end < num_rows {
-                overscan_row_to_prefetch = Some(row_range.end);
+        .show_viewport(ui, |ui, viewport| {
+            let spacing_y = ui.spacing().item_spacing.y;
+            let row_step = row_height + spacing_y;
+            ui.set_height((row_step * num_rows as f32 - spacing_y).max(0.0));
+
+            if scroll_to_selection {
+                if let Some(pos) = selected_filtered_pos.filter(|&p| p < filtered_indices.len()) {
+                    let target_row = pos / columns;
+                    let target_y = ui.max_rect().top() + target_row as f32 * row_step;
+                    let target_rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().left(), target_y),
+                        egui::vec2(1.0, row_height),
+                    );
+                    ui.scroll_to_rect(target_rect, None);
+                }
             }
 
-            for row in row_range {
-                ui.horizontal(|ui| {
-                    ui.add_space(GRID_PADDING);
-
-                    for col in 0..columns {
-                        let filtered_pos = row.saturating_mul(columns) + col;
-                        let Some(&entry_index) = filtered_indices.get(filtered_pos) else {
-                            break;
-                        };
-                        let Some(entry) = entries.get(entry_index) else {
-                            continue;
-                        };
-
-                        render_card(
-                            ui,
-                            &mut actions,
-                            entry,
-                            filtered_pos,
-                            thumb_size,
-                            selected_filtered_pos,
-                            thumb_manager,
-                            can_paste,
-                            cut_path,
-                        );
-
-                        ui.add_space(SPACING);
-                    }
-                });
+            let min_row = ((viewport.min.y / row_step).floor().max(0.0) as usize).min(num_rows);
+            let max_row =
+                ((viewport.max.y / row_step).ceil().max(0.0) as usize + 1).min(num_rows);
+            if min_row > 0 {
+                overscan_prev_row = Some(min_row - 1);
             }
+            if max_row < num_rows {
+                overscan_next_row = Some(max_row);
+            }
+
+            let y_min = ui.max_rect().top() + min_row as f32 * row_step;
+            let y_max = ui.max_rect().top() + max_row as f32 * row_step;
+            let area_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area_rect), |ui| {
+                ui.skip_ahead_auto_ids(min_row);
+                for row in min_row..max_row {
+                    ui.horizontal(|ui| {
+                        ui.add_space(GRID_PADDING);
+
+                        for col in 0..columns {
+                            let filtered_pos = row.saturating_mul(columns) + col;
+                            let Some(&entry_index) = filtered_indices.get(filtered_pos) else {
+                                break;
+                            };
+                            let Some(entry) = entries.get(entry_index) else {
+                                continue;
+                            };
+
+                            render_card(
+                                ui,
+                                &mut actions,
+                                entry,
+                                filtered_pos,
+                                thumb_size,
+                                selected_filtered_pos,
+                                thumb_manager,
+                                can_paste,
+                                cut_path,
+                            );
+
+                            ui.add_space(SPACING);
+                        }
+                    });
+                }
+            });
         });
 
-    if let Some(next_row) = overscan_row_to_prefetch {
+    for overscan_row in [overscan_prev_row, overscan_next_row].into_iter().flatten() {
         for col in 0..columns {
-            let filtered_pos = next_row.saturating_mul(columns) + col;
+            let filtered_pos = overscan_row.saturating_mul(columns) + col;
             let Some(&entry_index) = filtered_indices.get(filtered_pos) else {
                 break;
             };
