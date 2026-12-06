@@ -234,3 +234,118 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
         .map(|_| ())
         .map_err(|e| format!("Failed to launch explorer: {}", e))
 }
+
+/// Formats a Unix timestamp (`seconds since 1970-01-01 UTC`) in the host
+/// Windows local timezone as `YYYY/MM/DD HH:MM` (or `YYYY/MM/DD HH:MM:SS`
+/// when `include_seconds` is `true`). Returns `"-"` for `<= 0`.
+pub fn format_modified_local(unix_secs: i64, include_seconds: bool) -> String {
+    if unix_secs <= 0 {
+        return "-".to_string();
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+        let ticks = (unix_secs as u64)
+            .saturating_add(11_644_473_600)
+            .saturating_mul(10_000_000);
+        let ft = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+
+        let mut utc_st = SYSTEMTIME::default();
+        let mut local_st = SYSTEMTIME::default();
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc_st).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut local_st).is_ok()
+        };
+        if ok {
+            return if include_seconds {
+                format!(
+                    "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
+                    local_st.wYear,
+                    local_st.wMonth,
+                    local_st.wDay,
+                    local_st.wHour,
+                    local_st.wMinute,
+                    local_st.wSecond
+                )
+            } else {
+                format!(
+                    "{:04}/{:02}/{:02} {:02}:{:02}",
+                    local_st.wYear,
+                    local_st.wMonth,
+                    local_st.wDay,
+                    local_st.wHour,
+                    local_st.wMinute
+                )
+            };
+        }
+    }
+
+    format_modified_utc_fallback(unix_secs, include_seconds)
+}
+
+fn format_modified_utc_fallback(unix_secs: i64, include_seconds: bool) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    if include_seconds {
+        format!(
+            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
+            year, month, day, hour, minute, second
+        )
+    } else {
+        format!(
+            "{:04}/{:02}/{:02} {:02}:{:02}",
+            year, month, day, hour, minute
+        )
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 {
+        z.div_euclid(146_097)
+    } else {
+        (z - 146_096).div_euclid(146_097)
+    };
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_modified_local_handles_zero_and_valid_timestamps() {
+        assert_eq!(format_modified_local(0, false), "-");
+        assert_eq!(format_modified_local(-5, true), "-");
+
+        let short = format_modified_local(1_700_000_000, false);
+        assert_eq!(short.len(), 16);
+        assert_eq!(short.as_bytes()[4], b'/');
+        assert_eq!(short.as_bytes()[7], b'/');
+        assert_eq!(short.as_bytes()[10], b' ');
+        assert_eq!(short.as_bytes()[13], b':');
+
+        let long = format_modified_local(1_700_000_000, true);
+        assert_eq!(long.len(), 19);
+        assert_eq!(long.as_bytes()[16], b':');
+    }
+}

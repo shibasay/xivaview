@@ -21,6 +21,7 @@ use crate::thumb_manager::ThumbManager;
 use crate::ui::file_dialogs::{
     render_file_dialog, FileDialogAction, FileDialogState, TransferMode,
 };
+use crate::ui::file_list::render_file_list;
 use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
 use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
@@ -832,6 +833,22 @@ impl ViXApp {
         }
     }
 
+    fn apply_sort_preserving_selection(&mut self) {
+        let selected_source = self.selected_entry().map(|e| e.source.clone());
+        sort_entries(
+            &mut self.entries,
+            self.config.sort_key,
+            self.config.sort_order,
+        );
+        self.apply_filter();
+
+        if let Some(src) = selected_source {
+            self.selected_filtered_pos = self.filtered_indices.iter().position(|&idx| {
+                self.entries.get(idx).is_some_and(|e| e.source == src)
+            });
+        }
+    }
+
     fn move_selection(&mut self, delta: isize) {
         if self.filtered_indices.is_empty() {
             self.selected_filtered_pos = None;
@@ -866,16 +883,9 @@ impl ViXApp {
                         self.toggle_favorite_path(path);
                     }
                 }
-                ToolbarAction::SortChanged => {
-                    sort_entries(
-                        &mut self.entries,
-                        self.config.sort_key,
-                        self.config.sort_order,
-                    );
-                    self.apply_filter();
-                }
+                ToolbarAction::SortChanged => self.apply_sort_preserving_selection(),
                 ToolbarAction::FilterChanged => self.apply_filter(),
-                ToolbarAction::ToggleRightPane => {
+                ToolbarAction::ToggleFileListPane | ToolbarAction::ToggleRightPane => {
                     ctx.request_repaint();
                 }
                 ToolbarAction::CopySelected => {
@@ -1070,6 +1080,7 @@ impl ViXApp {
                 &mut self.config.sort_order,
                 &mut self.filter_query,
                 &mut self.config.thumb_size,
+                &mut self.config.show_file_list_pane,
                 &mut self.config.show_right_pane,
                 &file_ops_state,
             );
@@ -1235,7 +1246,7 @@ impl ViXApp {
         let tree_resp = egui::SidePanel::left("left_tree_panel")
             .default_width(self.config.left_pane_width)
             .resizable(true)
-            .width_range(160.0..=450.0)
+            .width_range(140.0..=450.0)
             .show(ctx, |ui| {
                 let actions = render_folder_tree(
                     ui,
@@ -1245,7 +1256,44 @@ impl ViXApp {
                 );
                 self.handle_folder_tree_actions(actions, ctx);
             });
-        self.config.left_pane_width = tree_resp.response.rect.width().clamp(160.0, 450.0);
+        self.config.left_pane_width = tree_resp.response.rect.width().clamp(140.0, 450.0);
+
+        if self.config.show_file_list_pane {
+            let can_paste = self.can_paste_here();
+            let cut_path = self
+                .clipboard
+                .as_ref()
+                .filter(|c| c.op == ClipboardOp::Cut)
+                .map(|c| c.path.as_path())
+                .map(PathBuf::from);
+            let mut sort_changed = false;
+            let mut list_actions = Vec::new();
+            let list_resp = egui::SidePanel::left("file_list_panel")
+                .default_width(self.config.file_list_pane_width)
+                .resizable(true)
+                .width_range(180.0..=700.0)
+                .show(ctx, |ui| {
+                    let res = render_file_list(
+                        ui,
+                        &self.entries,
+                        &self.filtered_indices,
+                        self.selected_filtered_pos,
+                        &mut self.config.sort_key,
+                        &mut self.config.sort_order,
+                        can_paste,
+                        cut_path.as_deref(),
+                    );
+                    sort_changed = res.sort_changed;
+                    list_actions = res.actions;
+                });
+            self.config.file_list_pane_width =
+                list_resp.response.rect.width().clamp(180.0, 700.0);
+            if sort_changed {
+                self.apply_sort_preserving_selection();
+                ctx.request_repaint();
+            }
+            self.handle_grid_actions(list_actions, ctx);
+        }
 
         if self.config.show_right_pane {
             let selected_entry = self.selected_entry().cloned();

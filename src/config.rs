@@ -25,8 +25,12 @@ pub struct AppConfig {
     pub window_width: f32,
     /// Initial height of the main window.
     pub window_height: f32,
-    /// Width of the left (list) pane.
+    /// Width of the left (tree) pane.
     pub left_pane_width: f32,
+    /// Width of the file list pane placed beside the folder tree.
+    pub file_list_pane_width: f32,
+    /// Whether the file list pane is visible.
+    pub show_file_list_pane: bool,
     /// Width of the right (details) pane.
     pub right_pane_width: f32,
     /// Whether the right pane is visible.
@@ -51,6 +55,8 @@ impl Default for AppConfig {
             window_width: 1280.0,
             window_height: 820.0,
             left_pane_width: 240.0,
+            file_list_pane_width: 340.0,
+            show_file_list_pane: true,
             right_pane_width: 320.0,
             show_right_pane: true,
             thumb_size: 160.0,
@@ -157,6 +163,8 @@ mod tests {
             window_width: 1920.0,
             window_height: 1080.0,
             left_pane_width: 300.0,
+            file_list_pane_width: 380.0,
+            show_file_list_pane: false,
             right_pane_width: 400.0,
             show_right_pane: false,
             thumb_size: 256.0,
@@ -173,6 +181,8 @@ mod tests {
         assert_eq!(parsed.window_width, cfg.window_width);
         assert_eq!(parsed.window_height, cfg.window_height);
         assert_eq!(parsed.left_pane_width, cfg.left_pane_width);
+        assert_eq!(parsed.file_list_pane_width, cfg.file_list_pane_width);
+        assert_eq!(parsed.show_file_list_pane, cfg.show_file_list_pane);
         assert_eq!(parsed.right_pane_width, cfg.right_pane_width);
         assert_eq!(parsed.show_right_pane, cfg.show_right_pane);
         assert_eq!(parsed.thumb_size, cfg.thumb_size);

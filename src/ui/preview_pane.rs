@@ -226,7 +226,11 @@ fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry, metadata: Option<&Imag
                 },
             );
             meta_row(ui, "サイズ", &format_file_size(entry.size));
-            meta_row(ui, "更新日時", &format_modified(entry.modified_unix));
+            meta_row(
+                ui,
+                "更新日時",
+                &crate::fs_win::format_modified_local(entry.modified_unix, true),
+            );
             meta_row(ui, "パス", &entry.source.display_path());
         });
 
@@ -277,48 +281,4 @@ fn kind_label(kind: MediaKind) -> &'static str {
         MediaKind::Video => "動画",
         MediaKind::Archive => "書庫",
     }
-}
-
-/// Formats a Unix timestamp as `YYYY-MM-DD HH:MM:SS` (UTC), or `"-"` when
-/// `unix_secs` is `0` (unknown) or negative.
-fn format_modified(unix_secs: i64) -> String {
-    if unix_secs <= 0 {
-        return "-".to_string();
-    }
-
-    let days = unix_secs.div_euclid(86_400);
-    let secs_of_day = unix_secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        year,
-        month,
-        day,
-        secs_of_day / 3600,
-        (secs_of_day % 3600) / 60,
-        secs_of_day % 60,
-    )
-}
-
-/// Converts days since the Unix epoch to a `(year, month, day)` civil date.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 {
-        z.div_euclid(146_097)
-    } else {
-        (z - 146_096).div_euclid(146_097)
-    };
-
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-
-    let year = if month <= 2 { y + 1 } else { y };
-    (year, month, day)
 }

@@ -21,6 +21,8 @@ pub enum ToolbarAction {
     SortChanged,
     /// The user changed the filter query.
     FilterChanged,
+    /// The user toggled the visibility of the file list pane.
+    ToggleFileListPane,
     /// The user toggled the visibility of the right pane.
     ToggleRightPane,
     /// Copy selected file to internal clipboard (`Ctrl+C`).
@@ -53,6 +55,7 @@ pub fn render_toolbar(
     sort_order: &mut SortOrder,
     filter_query: &mut String,
     thumb_size: &mut f32,
+    show_file_list_pane: &mut bool,
     show_right_pane: &mut bool,
     file_ops: &ToolbarFileOpsState<'_>,
 ) -> Vec<ToolbarAction> {
@@ -233,6 +236,20 @@ pub fn render_toolbar(
         // ---- View ---------------------------------------------------------
         ui.add(egui::Slider::new(thumb_size, 80.0..=280.0).show_value(false))
             .on_hover_text("サムネイルサイズ");
+
+        let list_label = if *show_file_list_pane {
+            "リスト: ON"
+        } else {
+            "リスト: OFF"
+        };
+        if ui
+            .button(list_label)
+            .on_hover_text("ファイルリストペインの表示を切り替える")
+            .clicked()
+        {
+            *show_file_list_pane = !*show_file_list_pane;
+            actions.push(ToolbarAction::ToggleFileListPane);
+        }
 
         let pane_label = if *show_right_pane {
             "詳細パネル: ON"
