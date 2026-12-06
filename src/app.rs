@@ -695,12 +695,15 @@ impl ViXApp {
                 let index_display = format!("({}/{})", display_idx, total);
 
                 let entry_copy = self.selected_entry().cloned();
-                if entry_copy.is_some() {
-                    self.image_manager.prefetch_neighbors(
-                        &self.entries,
-                        &self.filtered_indices,
-                        selected_pos,
-                    );
+                if let Some(e) = entry_copy.as_ref() {
+                    self.image_manager.ensure_requested(e);
+                    if self.image_manager.is_ready(&e.source) {
+                        self.image_manager.prefetch_neighbors(
+                            &self.entries,
+                            &self.filtered_indices,
+                            selected_pos,
+                        );
+                    }
                 }
 
                 let metadata = entry_copy
@@ -782,9 +785,11 @@ impl ViXApp {
                 .width_range(200.0..=550.0)
                 .show(ctx, |ui| {
                     let actions = {
-                        let preview_tex = selected_entry
-                            .as_ref()
-                            .and_then(|e| self.thumb_manager.get_ready_texture(&e.source));
+                        let preview_tex = selected_entry.as_ref().and_then(|e| {
+                            self.image_manager
+                                .get_ready_texture(&e.source)
+                                .or_else(|| self.thumb_manager.get_ready_texture(&e.source))
+                        });
                         render_preview_pane(
                             ui,
                             selected_entry.as_ref(),
@@ -844,15 +849,19 @@ impl ViXApp {
                             _ => String::new(),
                         };
 
-                        if let Some(pos) = self.detached_pos {
-                            self.image_manager.prefetch_neighbors(
-                                &self.entries,
-                                &self.filtered_indices,
-                                pos,
-                            );
-                        }
-
                         let entry_copy = self.detached_current_entry().cloned();
+                        if let Some(e) = entry_copy.as_ref() {
+                            self.image_manager.ensure_requested(e);
+                            if let Some(pos) = self.detached_pos {
+                                if self.image_manager.is_ready(&e.source) {
+                                    self.image_manager.prefetch_neighbors(
+                                        &self.entries,
+                                        &self.filtered_indices,
+                                        pos,
+                                    );
+                                }
+                            }
+                        }
                         let metadata = entry_copy
                             .as_ref()
                             .and_then(|e| self.image_manager.request_or_get_metadata(e).cloned());

@@ -86,11 +86,10 @@ impl ViewerState {
         self.pan = egui::Vec2::ZERO;
     }
 
-    /// Switches to actual-size rendering (`zoom = 1.0`).
-    pub fn set_actual_size(&mut self, fit_scale: f32) {
-        let _ = fit_scale;
+    /// Switches to actual-size rendering using the given scale (`1.0 / pixels_per_point`).
+    pub fn set_actual_size(&mut self, actual_scale: f32) {
         self.fit_mode = false;
-        self.zoom = 1.0;
+        self.zoom = actual_scale.clamp(0.05, 32.0);
         self.pan = egui::Vec2::ZERO;
     }
 
@@ -232,6 +231,8 @@ pub fn render_viewer(
     // ── Resolve active texture (full-res / animated GIF / fallback thumb) ──
     let mut active_tex: Option<(egui::TextureId, egui::Vec2)> = None;
     let mut is_fallback = false;
+    let mut is_loading_full = false;
+    let mut load_error: Option<String> = None;
     let mut status_message: Option<String> = None;
 
     match &full_status {
@@ -262,20 +263,27 @@ pub fn render_viewer(
             }
         }
         ImageStatus::Loading => {
-            status_message = Some("画像を読み込み中...".to_string());
+            is_loading_full = true;
+            if let Some((tid, size)) = fallback_thumb {
+                active_tex = Some((tid, size));
+                is_fallback = true;
+            } else {
+                status_message = Some("画像を読み込み中...".to_string());
+            }
         }
         ImageStatus::Failed(msg) => {
-            status_message = Some(format!("読み込みに失敗しました: {}", msg));
+            load_error = Some((*msg).to_string());
+            if let Some((tid, size)) = fallback_thumb {
+                active_tex = Some((tid, size));
+                is_fallback = true;
+            } else {
+                status_message = Some(format!("フル解像度の読み込みに失敗しました: {}", msg));
+            }
         }
     }
 
-    if active_tex.is_none() {
-        if let Some((tid, size)) = fallback_thumb {
-            active_tex = Some((tid, size));
-            is_fallback = true;
-            status_message = None;
-        }
-    }
+    let ppp = ctx.pixels_per_point().max(0.5);
+    let actual_pixel_scale = 1.0 / ppp;
 
     let tex_size = active_tex
         .map(|(_, s)| s)
@@ -323,6 +331,31 @@ pub fn render_viewer(
                             .strong()
                             .color(Color32::LIGHT_GRAY),
                     );
+                    if load_error.is_some() {
+                        ui.label(
+                            egui::RichText::new("読込失敗")
+                                .small()
+                                .color(Color32::from_rgb(255, 110, 110)),
+                        );
+                    } else if is_loading_full {
+                        ui.label(
+                            egui::RichText::new("サムネ表示中…")
+                                .small()
+                                .color(Color32::from_rgb(240, 200, 90)),
+                        );
+                    } else if !is_fallback {
+                        if let Some((_, s)) = active_tex {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}×{}",
+                                    s.x.round() as u32,
+                                    s.y.round() as u32
+                                ))
+                                .small()
+                                .color(Color32::GRAY),
+                            );
+                        }
+                    }
 
                     ui.separator();
 
@@ -338,7 +371,7 @@ pub fn render_viewer(
                     if ui.button("-").on_hover_text("縮小 (-)").clicked() {
                         state.zoom_by(1.0 / 1.25, fit_scale_est, canvas_rect_est.center(), None);
                     }
-                    ui.label(format!("{:.0}%", bar_scale * 100.0));
+                    ui.label(format!("{:.0}%", bar_scale * ppp * 100.0));
                     if ui.button("+").on_hover_text("拡大 (+)").clicked() {
                         state.zoom_by(1.25, fit_scale_est, canvas_rect_est.center(), None);
                     }
@@ -346,7 +379,7 @@ pub fn render_viewer(
                         state.set_fit();
                     }
                     if ui.button("100% (1)").clicked() {
-                        state.set_actual_size(fit_scale_est);
+                        state.set_actual_size(actual_pixel_scale);
                     }
 
                     ui.separator();
@@ -447,7 +480,7 @@ pub fn render_viewer(
             state.set_fit();
         }
         if actual_k {
-            state.set_actual_size(fit_scale);
+            state.set_actual_size(actual_pixel_scale);
         }
         let anchor = hover_pos.filter(|p| canvas_rect.contains(*p));
         if zoom_in_k {
@@ -505,7 +538,7 @@ pub fn render_viewer(
 
     if response.double_clicked() {
         if state.fit_mode {
-            state.set_actual_size(fit_scale);
+            state.set_actual_size(actual_pixel_scale);
         } else {
             state.set_fit();
         }
@@ -540,7 +573,7 @@ pub fn render_viewer(
         );
     }
 
-    if is_fallback {
+    if is_fallback && is_loading_full {
         let pill_size = egui::vec2(120.0, 22.0);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(
@@ -558,6 +591,29 @@ pub fn render_viewer(
             egui::FontId::proportional(12.0),
             Color32::WHITE,
         );
+    }
+
+    if let Some(err) = load_error.as_deref() {
+        if active_tex.is_some() {
+            let msg = format!("フル解像度読込失敗: {}", err);
+            let banner_w = (canvas_rect.width() - 24.0).clamp(220.0, 720.0);
+            let banner_rect = egui::Rect::from_center_size(
+                egui::pos2(canvas_rect.center().x, canvas_rect.max.y - 22.0),
+                egui::vec2(banner_w, 24.0),
+            );
+            painter.rect_filled(
+                banner_rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(120, 24, 24, 225),
+            );
+            painter.text(
+                banner_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                egui::FontId::proportional(12.0),
+                Color32::WHITE,
+            );
+        }
     }
 
     // ── EXIF HUD overlay ────────────────────────────────────────────────────
@@ -578,7 +634,7 @@ pub fn render_viewer(
         lines.push(format!("ファイル: {}", filename));
         lines.push(format!("解像度: {}", dimensions_text));
         lines.push(format!("容量: {}", size_text));
-        lines.push(format!("ズーム: {:.0}%", effective_scale_now * 100.0));
+        lines.push(format!("ズーム: {:.0}%", effective_scale_now * ppp * 100.0));
 
         if let Some(meta) = metadata {
             for (label, value) in meta.exif_fields.iter().take(10) {
@@ -703,9 +759,14 @@ mod tests {
         s.pan = egui::vec2(4.0, 4.0);
         s.fit_mode = false;
 
-        s.set_actual_size(0.5);
+        s.set_actual_size(1.0);
         assert!(!s.fit_mode);
         assert_eq!(s.zoom, 1.0);
+        assert_eq!(s.pan, egui::Vec2::ZERO);
+
+        s.set_actual_size(0.5);
+        assert!(!s.fit_mode);
+        assert_eq!(s.zoom, 0.5);
         assert_eq!(s.pan, egui::Vec2::ZERO);
 
         s.zoom = 3.0;

@@ -214,7 +214,8 @@ impl ThumbManager {
                     let handle = ctx.load_texture(
                         name,
                         egui::ColorImage::from_rgba_unmultiplied(size, &img.rgba),
-                        egui::TextureOptions::LINEAR,
+                        egui::TextureOptions::LINEAR
+                            .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                     );
                     self.textures.put(res.source, CachedTex::Ready(handle));
                 }

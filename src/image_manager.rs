@@ -164,6 +164,41 @@ impl ImageManager {
         self.metadata_in_flight.clear();
     }
 
+    /// Ensures full-resolution decoding is queued (or promoted to high priority)
+    /// for `entry` without returning a borrow.
+    pub fn ensure_requested(&mut self, entry: &MediaEntry) {
+        if entry.kind != MediaKind::Image || self.textures.contains(&entry.source) {
+            return;
+        }
+
+        if !self.in_flight.contains(&entry.source) {
+            self.push_job(entry, true);
+        } else {
+            let mut queue = self.image_queue.0.lock().unwrap();
+            if let Some(pos) = queue.iter().position(|job| job.entry.source == entry.source) {
+                if let Some(mut job) = queue.remove(pos) {
+                    job.high_priority = true;
+                    queue.push_back(job);
+                    self.image_queue.1.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if a decoded full-resolution image is already cached.
+    pub fn is_ready(&self, source: &EntrySource) -> bool {
+        matches!(self.textures.peek(source), Some(CachedFullImage::Ready(_)))
+    }
+
+    /// Returns the first frame's texture handle if already cached in memory
+    /// without mutating LRU order or queuing a decode.
+    pub fn get_ready_texture(&self, source: &EntrySource) -> Option<&egui::TextureHandle> {
+        match self.textures.peek(source) {
+            Some(CachedFullImage::Ready(img)) => img.frames.first().map(|f| &f.texture),
+            _ => None,
+        }
+    }
+
     /// Requests full-resolution decoding of `entry`, or returns its cached status.
     pub fn request_or_get(&mut self, entry: &MediaEntry) -> ImageStatus<'_> {
         if entry.kind != MediaKind::Image {
@@ -171,9 +206,7 @@ impl ImageManager {
         }
 
         if !self.textures.contains(&entry.source) {
-            if !self.in_flight.contains(&entry.source) {
-                self.push_job(entry, true);
-            }
+            self.ensure_requested(entry);
             return ImageStatus::Loading;
         }
 
@@ -451,7 +484,7 @@ fn upload_texture(
     ctx.load_texture(
         format!("ViXmodoki::full::{}#{}", source.display_path(), frame_idx),
         egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba),
-        egui::TextureOptions::LINEAR,
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
     )
 }
 
@@ -536,5 +569,28 @@ mod tests {
         assert!(!sources.contains(&entries[1].source));
         assert!(!sources.contains(&entries[4].source));
         assert!(!sources.contains(&entries[7].source));
+    }
+
+    #[test]
+    fn ensure_requested_promotes_prefetched_job_to_high_priority_back() {
+        let mut manager = test_manager();
+        let a = image_entry("a.png");
+        let b = image_entry("b.png");
+
+        manager.prefetch_entry(&a);
+        manager.prefetch_entry(&b);
+
+        {
+            let queue = manager.image_queue.0.lock().unwrap();
+            assert_eq!(queue.back().unwrap().entry.source, a.source);
+            assert!(!queue.back().unwrap().high_priority);
+        }
+
+        manager.ensure_requested(&b);
+
+        let queue = manager.image_queue.0.lock().unwrap();
+        let promoted = queue.back().expect("promoted job missing");
+        assert_eq!(promoted.entry.source, b.source);
+        assert!(promoted.high_priority);
     }
 }

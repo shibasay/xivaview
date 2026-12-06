@@ -177,9 +177,11 @@ pub fn decode_raster_thumbnail_from_bytes(
 
     let orientation = read_exif_orientation(bytes);
 
-    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| format!("failed to detect image format: {}", e))?
+        .map_err(|e| format!("failed to detect image format: {}", e))?;
+    reader.no_limits();
+    let img = reader
         .decode()
         .map_err(|e| format!("failed to decode image: {}", e))?;
 
@@ -480,9 +482,11 @@ pub fn decode_full_from_bytes(
 
     let orientation = read_exif_orientation(bytes);
 
-    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| format!("failed to detect image format: {}", e))?
+        .map_err(|e| format!("failed to detect image format: {}", e))?;
+    reader.no_limits();
+    let img = reader
         .decode()
         .map_err(|e| format!("failed to decode image: {}", e))?;
 
