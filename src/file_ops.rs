@@ -1,4 +1,4 @@
-//! File operations for `ViXmodoki` (recycle-bin deletion, rename, copy, move,
+//! File operations for `XiVaView` (recycle-bin deletion, rename, copy, move,
 //! and native folder picking).
 
 use std::path::{Path, PathBuf};
@@ -302,7 +302,7 @@ mod tests {
             let mut created = None;
             for attempt in 0u32..1_000u32 {
                 let path = std::env::temp_dir().join(format!(
-                    "vixmodoki_file_ops_test_{}_{}_{}_{}",
+                    "xivaview_file_ops_test_{}_{}_{}_{}",
                     tag,
                     std::process::id(),
                     seq,

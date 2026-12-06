@@ -1,4 +1,4 @@
-//! Modal dialogs used by `ViXmodoki` for file operations: recycle-bin delete
+//! Modal dialogs used by `XiVaView` for file operations: recycle-bin delete
 //! confirmation, inline rename, and destination folder selection for move/copy.
 
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-//! Thumbnail decoding helpers for `ViXmodoki`.
+//! Thumbnail decoding helpers for `XiVaView`.
 //!
 //! This module turns raw media bytes (files on disk, or entries inside an
 //! archive) into compact `RgbaImageData` thumbnails that can be cached on

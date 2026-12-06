@@ -1,4 +1,6 @@
-# ViXmodoki
+# XiVaView
+
+**XiVaView**（読み: シヴァビュー / "shiva-view"）— e**X**treme **i**mage **V**iewer, **a**ccelerated.
 
 Windows 向けの軽量・高速な純 Rust 製ネイティブ画像ブラウザ＆ビューアー（ViX 風 4 ペイン構成）です。
 旧 Tauri v2 + Svelte プロトタイプ（Git タグ `legacy-tauri-v1`）を刷新し、WebView2 を廃した `eframe` / `egui` + Win32 API 構成で再設計しました。
@@ -9,7 +11,7 @@ Windows 向けの軽量・高速な純 Rust 製ネイティブ画像ブラウザ
 - **爆速ハイブリッド・サムネイル（Phase 2）**:
   - Windows Shell (`IShellItemImageFactory`) による Explorer キャッシュ＆動画サムネイルの高速抽出
   - `image` (`zune-jpeg`) + `kamadak-exif`（EXIF 向き自動回転）+ `resvg`（SVG）+ `fast_image_resize`（SIMD 縮小）+ WIC（HEIC / AVIF 対応）
-  - `redb` 永続ディスクキャッシュ（`%LOCALAPPDATA%\ViXmodoki\thumbnails.redb`）＆可視範囲優先バックグラウンドワーカー＋GPU テクスチャ LRU
+  - `redb` 永続ディスクキャッシュ（`%LOCALAPPDATA%\XiVaView\cache\thumbnails.redb`）＆可視範囲優先バックグラウンドワーカー＋GPU テクスチャ LRU
 - **高機能インタラクティブビューアー（Phase 3）**:
   - 同一ウィンドウ拡大表示 ＋ 「別ウィンドウで開く」独立ビューポート
   - フル解像度デコード＆前後 ±2 枚バックグラウンド先読み
@@ -33,7 +35,7 @@ Windows 向けの軽量・高速な純 Rust 製ネイティブ画像ブラウザ
 - **動画・書庫対応**:
   - `.zip` / `.cbz` 書庫内の画像を展開せずに直接一覧・閲覧
   - 動画ファイルは既定の外部プレイヤーで再生
-- **設定永続化**: `%APPDATA%\ViXmodoki\config.toml` にウィンドウ・ペイン・ソート・お気に入り・履歴を保存
+- **設定永続化**: `%APPDATA%\XiVaView\config\config.toml` にウィンドウ・ペイン・ソート・お気に入り・履歴を保存
 - **操作ガイド＆高速キーボード操作（Phase 5）**:
   - `F1` / `?` またはツールバー「`?`」ボタンで全ショートカット一覧をモーダル表示
   - `Home` / `End` / `PageUp` / `PageDown` / 矢印キー移動時のリスト・サムネイル自動スクロール追従、`Ctrl+F` でフィルタ即時フォーカス
@@ -65,4 +67,4 @@ cargo test
 cargo build --release
 ```
 
-生成先: `target\release\vixmodoki.exe`
+生成先: `target\release\xivaview.exe`

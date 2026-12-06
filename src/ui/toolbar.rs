@@ -1,4 +1,4 @@
-//! Top toolbar for `ViXmodoki`.
+//! Top toolbar for `XiVaView`.
 
 use std::path::Path;
 

@@ -1,4 +1,4 @@
-//! Right-hand preview and metadata pane for `ViXmodoki`.
+//! Right-hand preview and metadata pane for `XiVaView`.
 
 use crate::exif_info::ImageMetadata;
 use crate::model::{format_file_size, MediaEntry, MediaKind};

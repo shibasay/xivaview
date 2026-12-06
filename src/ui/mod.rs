@@ -1,4 +1,4 @@
-//! UI modules for `ViXmodoki`.
+//! UI modules for `XiVaView`.
 
 pub mod file_dialogs;
 pub mod file_list;

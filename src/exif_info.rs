@@ -194,7 +194,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn tmp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("vixmodoki_exif_test_{}_{}", std::process::id(), name))
+        std::env::temp_dir().join(format!("xivaview_exif_test_{}_{}", std::process::id(), name))
     }
 
     #[test]

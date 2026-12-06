@@ -1,4 +1,4 @@
-//! Data model for the `ViXmodoki` native image browser and viewer.
+//! Data model for the `XiVaView` native image browser and viewer.
 //!
 //! This module contains the core types used to represent browse locations,
 //! media entries, and sorting/filtering/formatting helpers.

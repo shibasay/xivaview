@@ -1,4 +1,4 @@
-//! On-disk cache for generated thumbnails (`ViXmodoki`).
+//! On-disk cache for generated thumbnails (`XiVaView`).
 //!
 //! The cache is backed by an embedded [`redb`] database stored in the user's
 //! cache directory. Everything is best-effort: any I/O or storage failure is
@@ -27,7 +27,7 @@ pub struct ThumbDiskCache {
 impl ThumbDiskCache {
     /// Opens the cache at the default platform cache location.
     pub fn open_default() -> Self {
-        let Some(project_dirs) = directories::ProjectDirs::from("", "", "ViXmodoki") else {
+        let Some(project_dirs) = directories::ProjectDirs::from("", "", "XiVaView") else {
             log::warn!("could not determine the cache directory; thumbnail disk cache disabled");
             return Self { db: None };
         };
@@ -245,7 +245,7 @@ mod tests {
             .unwrap_or(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "vixmodoki_thumb_cache_test_{tag}_{pid}_{nanos}_{seq}.redb"
+            "xivaview_thumb_cache_test_{tag}_{pid}_{nanos}_{seq}.redb"
         ))
     }
 

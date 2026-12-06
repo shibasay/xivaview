@@ -1,4 +1,4 @@
-//! Application shell for `ViXmodoki`.
+//! Application shell for `XiVaView`.
 //!
 //! [`ViXApp`] owns all mutable browser state and implements [`eframe::App`].
 
@@ -1547,7 +1547,7 @@ impl ViXApp {
     }
 
     fn render_detached_viewer(&mut self, ctx: &egui::Context) {
-        let viewport_id = egui::ViewportId::from_hash_of("vixmodoki_detached_viewer");
+        let viewport_id = egui::ViewportId::from_hash_of("xivaview_detached_viewer");
         let title = self
             .detached_current_entry()
             .map(|entry| entry.name.clone())
@@ -1556,7 +1556,7 @@ impl ViXApp {
         ctx.show_viewport_immediate(
             viewport_id,
             egui::ViewportBuilder::default()
-                .with_title(format!("ViXmodoki – {}", title))
+                .with_title(format!("XiVaView – {}", title))
                 .with_inner_size([1000.0, 750.0]),
             |ctx, _class| {
                 if ctx.input(|input| input.viewport().close_requested()) {

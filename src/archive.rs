@@ -1,4 +1,4 @@
-//! Archive listing helpers for `ViXmodoki`.
+//! Archive listing helpers for `XiVaView`.
 //!
 //! Provides functions to enumerate image entries inside ZIP-style archives
 //! (`zip` / `cbz`) and to read individual entry bytes.
@@ -114,7 +114,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "vixmodoki_test_archive_{}_{}.zip",
+            "xivaview_test_archive_{}_{}.zip",
             std::process::id(),
             nanos
         ));

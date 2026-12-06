@@ -1,4 +1,4 @@
-//! Japanese font registration for `ViXmodoki`.
+//! Japanese font registration for `XiVaView`.
 //!
 //! egui ships only ASCII/Latin fonts, so CJK glyphs would render as boxes by
 //! default. This module registers one of the Windows system Japanese fonts as
@@ -34,7 +34,7 @@ pub fn first_available_japanese_font() -> Option<Vec<u8>> {
         .find_map(|path| match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
-                log::debug!("ViXmodoki: could not read font {:?}: {err}", path);
+                log::debug!("XiVaView: could not read font {:?}: {err}", path);
                 None
             }
         })
@@ -46,7 +46,7 @@ pub fn first_available_japanese_font() -> Option<Vec<u8>> {
 /// egui's fonts are left untouched; this function never panics.
 pub fn configure_japanese_fonts(ctx: &Context) {
     let Some(bytes) = first_available_japanese_font() else {
-        log::warn!("ViXmodoki: no Japanese system font found; CJK glyphs may render as boxes");
+        log::warn!("XiVaView: no Japanese system font found; CJK glyphs may render as boxes");
         return;
     };
 

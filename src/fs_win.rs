@@ -1,4 +1,4 @@
-//! Filesystem helpers for `ViXmodoki` (Windows-oriented).
+//! Filesystem helpers for `XiVaView` (Windows-oriented).
 //!
 //! Provides drive enumeration, tree/media listing, and default-app launchers.
 //! Non-Windows platforms degrade gracefully.

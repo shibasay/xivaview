@@ -1,5 +1,5 @@
 //! Asynchronous full-resolution image decoding, neighbor prefetching,
-//! and EXIF metadata management for `ViXmodoki`.
+//! and EXIF metadata management for `XiVaView`.
 
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -472,7 +472,7 @@ fn upload_texture(
     rgba: &[u8],
 ) -> egui::TextureHandle {
     ctx.load_texture(
-        format!("ViXmodoki::full::{}#{}", source.display_path(), frame_idx),
+        format!("XiVaView::full::{}#{}", source.display_path(), frame_idx),
         egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba),
         egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
     )

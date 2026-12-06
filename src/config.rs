@@ -1,7 +1,7 @@
-//! Configuration persistence and helpers for `ViXmodoki`.
+//! Configuration persistence and helpers for `XiVaView`.
 //!
 //! The configuration lives in the user's config directory (via the
-//! `directories` crate) as `ViXmodoki\config.toml`. Loading never fails:
+//! `directories` crate) as `XiVaView\config\config.toml`. Loading never fails:
 //! anything unreadable or malformed simply falls back to defaults.
 
 use std::fs;
@@ -14,7 +14,7 @@ use crate::model::{SortKey, SortOrder};
 /// Maximum number of folder paths kept in `AppConfig::recent_folders`.
 pub const RECENT_FOLDERS_LIMIT: usize = 20;
 
-/// Persistent user settings for `ViXmodoki`.
+/// Persistent user settings for `XiVaView`.
 ///
 /// All fields are optional in TOML: any missing key falls back to the value
 /// produced by [`AppConfig::default`].
@@ -76,7 +76,7 @@ impl Default for AppConfig {
 ///
 /// Returns `None` when the platform user configuration directory is unavailable.
 pub fn config_file_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "ViXmodoki")
+    directories::ProjectDirs::from("", "", "XiVaView")
         .map(|dirs| dirs.config_dir().join("config.toml"))
 }
 
@@ -96,7 +96,7 @@ pub fn load_config() -> AppConfig {
     match toml::from_str::<AppConfig>(&raw) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("ViXmodoki: failed to parse {:?}: {err}; using defaults", path);
+            eprintln!("XiVaView: failed to parse {:?}: {err}; using defaults", path);
             AppConfig::default()
         }
     }

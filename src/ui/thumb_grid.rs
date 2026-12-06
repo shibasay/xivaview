@@ -1,4 +1,4 @@
-//! Virtualized thumbnail grid for `ViXmodoki`.
+//! Virtualized thumbnail grid for `XiVaView`.
 
 use std::path::Path;
 

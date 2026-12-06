@@ -1,4 +1,4 @@
-//! Background thumbnail pipeline for `ViXmodoki`.
+//! Background thumbnail pipeline for `XiVaView`.
 //!
 //! Coordinates a pool of worker threads that decode thumbnails off the UI
 //! thread, maintains an in-memory GPU texture LRU, and persists thumbnails

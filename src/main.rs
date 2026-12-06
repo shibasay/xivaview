@@ -24,12 +24,12 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([cfg.window_width, cfg.window_height])
             .with_min_inner_size([640.0, 480.0])
-            .with_title("ViXmodoki"),
+            .with_title("XiVaView"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "ViXmodoki",
+        "XiVaView",
         options,
         Box::new(move |cc| {
             fonts::configure_japanese_fonts(&cc.egui_ctx);

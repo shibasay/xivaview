@@ -3925,30 +3925,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vixmodoki"
-version = "1.0.0"
-dependencies = [
- "crossbeam-channel",
- "directories",
- "eframe",
- "egui",
- "env_logger",
- "fast_image_resize",
- "image",
- "kamadak-exif",
- "log",
- "lru",
- "redb",
- "resvg",
- "rfd",
- "serde",
- "toml",
- "trash",
- "windows 0.61.3",
- "zip",
-]
-
-[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4836,6 +4812,30 @@ checksum = "ec1cdab258fb55c0da61328dc52c8764709b249011b2cad0454c72f0bf10a1f6"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "xivaview"
+version = "1.0.0"
+dependencies = [
+ "crossbeam-channel",
+ "directories",
+ "eframe",
+ "egui",
+ "env_logger",
+ "fast_image_resize",
+ "image",
+ "kamadak-exif",
+ "log",
+ "lru",
+ "redb",
+ "resvg",
+ "rfd",
+ "serde",
+ "toml",
+ "trash",
+ "windows 0.61.3",
+ "zip",
 ]
 
 [[package]]

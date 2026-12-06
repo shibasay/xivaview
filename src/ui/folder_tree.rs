@@ -1,4 +1,4 @@
-//! Left-hand folder / drive navigation tree for `ViXmodoki`.
+//! Left-hand folder / drive navigation tree for `XiVaView`.
 //!
 //! The tree lists favorite folders, recently visited folders and logical drives.
 //! Children of directory nodes are enumerated lazily and cached so that
@@ -451,7 +451,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let path = std::env::temp_dir().join(format!(
-                "vixmodoki_tree_test_{}_{}_{}_{}",
+                "xivaview_tree_test_{}_{}_{}_{}",
                 tag,
                 std::process::id(),
                 seq,

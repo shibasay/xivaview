@@ -1,4 +1,4 @@
-//! Windows Shell thumbnail extraction and WIC decoding helpers for `ViXmodoki`.
+//! Windows Shell thumbnail extraction and WIC decoding helpers for `XiVaView`.
 //!
 //! Everything in this module is a thin wrapper around Win32 APIs so that the
 //! rest of the crate can stay platform agnostic: on non-Windows targets the
