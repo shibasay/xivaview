@@ -398,3 +398,208 @@ mod tests {
         assert_eq!(decoded.rgba, img.rgba);
     }
 }
+
+
+/// Upper bound applied to the longest edge when decoding full-resolution images.
+pub const FULL_IMAGE_MAX_EDGE: u32 = 8192;
+
+/// Upper bound applied to the longest edge when decoding full-resolution SVGs.
+pub const SVG_FULL_MAX_EDGE: u32 = 2048;
+
+/// Maximum number of GIF frames decoded into memory.
+const MAX_GIF_FRAMES: usize = 300;
+
+/// A single decoded frame of an animated image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimatedFrame {
+    pub image: RgbaImageData,
+    pub delay_ms: u32,
+}
+
+/// Full-resolution decoded media (either a static frame or animated frames).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedMedia {
+    Static(RgbaImageData),
+    Animated(Vec<AnimatedFrame>),
+}
+
+/// Decodes full-resolution image/GIF bytes into [`DecodedMedia`].
+pub fn decode_full_from_bytes(
+    bytes: &[u8],
+    ext: &str,
+    max_edge: u32,
+) -> Result<DecodedMedia, String> {
+    if ext.eq_ignore_ascii_case("svg") {
+        return decode_svg_thumbnail(bytes, max_edge.min(SVG_FULL_MAX_EDGE))
+            .map(DecodedMedia::Static);
+    }
+
+    if ext.eq_ignore_ascii_case("gif") {
+        use image::AnimationDecoder;
+
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+            .map_err(|e| format!("failed to create GIF decoder: {}", e))?;
+
+        let mut frames: Vec<AnimatedFrame> = Vec::new();
+
+        for frame_res in decoder.into_frames() {
+            let frame = frame_res.map_err(|e| format!("failed to decode GIF frame: {}", e))?;
+
+            let (numer, denom) = frame.delay().numer_denom_ms();
+            let raw_ms = if denom == 0 { 100 } else { numer / denom };
+            let delay_ms = if raw_ms == 0 { 100 } else { raw_ms.max(20) };
+
+            let rgba_img = frame.into_buffer();
+            let data = RgbaImageData {
+                width: rgba_img.width(),
+                height: rgba_img.height(),
+                rgba: rgba_img.into_raw(),
+            };
+
+            let resized = resize_rgba_fast(data, max_edge)?;
+            frames.push(AnimatedFrame {
+                image: resized,
+                delay_ms,
+            });
+
+            if frames.len() >= MAX_GIF_FRAMES {
+                break;
+            }
+        }
+
+        if frames.is_empty() {
+            return Err("GIF contained no frames".to_string());
+        }
+
+        if frames.len() == 1 {
+            return Ok(DecodedMedia::Static(frames.remove(0).image));
+        }
+
+        return Ok(DecodedMedia::Animated(frames));
+    }
+
+    let orientation = read_exif_orientation(bytes);
+
+    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("failed to detect image format: {}", e))?
+        .decode()
+        .map_err(|e| format!("failed to decode image: {}", e))?;
+
+    let img = apply_exif_orientation(img, orientation);
+
+    let rgba_img = img.to_rgba8();
+    let data = RgbaImageData {
+        width: rgba_img.width(),
+        height: rgba_img.height(),
+        rgba: rgba_img.into_raw(),
+    };
+
+    let resized = resize_rgba_fast(data, max_edge)?;
+    Ok(DecodedMedia::Static(resized))
+}
+
+/// Decodes full-resolution media for a [`MediaEntry`], falling back to WIC
+/// when pure-Rust decoders cannot handle the payload (e.g. HEIC / AVIF).
+pub fn decode_full_media(entry: &MediaEntry) -> Result<DecodedMedia, String> {
+    match &entry.source {
+        EntrySource::File(path) => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+
+            match decode_full_from_bytes(&bytes, &entry.extension, FULL_IMAGE_MAX_EDGE) {
+                Ok(media) => Ok(media),
+                Err(rust_err) => crate::win_shell::decode_wic_from_file(path, FULL_IMAGE_MAX_EDGE)
+                    .map(DecodedMedia::Static)
+                    .map_err(|wic_err| format!("{}; WIC fallback: {}", rust_err, wic_err)),
+            }
+        }
+        EntrySource::ArchiveEntry {
+            archive,
+            inner_path,
+        } => {
+            let bytes = crate::archive::read_archive_entry_bytes(archive, inner_path)?;
+
+            match decode_full_from_bytes(&bytes, &entry.extension, FULL_IMAGE_MAX_EDGE) {
+                Ok(media) => Ok(media),
+                Err(rust_err) => {
+                    crate::win_shell::decode_wic_from_bytes(&bytes, FULL_IMAGE_MAX_EDGE)
+                        .map(DecodedMedia::Static)
+                        .map_err(|wic_err| format!("{}; WIC fallback: {}", rust_err, wic_err))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod full_decode_tests {
+    use super::*;
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame, ImageBuffer, Rgba};
+
+    #[test]
+    fn decode_full_from_bytes_static_png() {
+        let rgba: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+
+        let mut png_bytes: Vec<u8> = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_bytes)
+            .write_image(&rgba, 2, 2, image::ExtendedColorType::Rgba8)
+            .expect("PNG encode failed");
+
+        let media = decode_full_from_bytes(&png_bytes, "png", 8192).expect("full decode failed");
+
+        match media {
+            DecodedMedia::Static(img) => {
+                assert_eq!(img.width, 2);
+                assert_eq!(img.height, 2);
+                assert_eq!(img.rgba, rgba);
+            }
+            DecodedMedia::Animated(_) => panic!("expected a static PNG decode result"),
+        }
+    }
+
+    #[test]
+    fn decode_full_from_bytes_animated_gif() {
+        let mut buf: Vec<u8> = Vec::new();
+
+        let frames = vec![
+            Frame::from_parts(
+                ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(2, 2, vec![255, 0, 0, 255].repeat(4))
+                    .unwrap(),
+                0,
+                0,
+                Delay::from_numer_denom_ms(120, 1),
+            ),
+            Frame::from_parts(
+                ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(2, 2, vec![0, 255, 0, 255].repeat(4))
+                    .unwrap(),
+                0,
+                0,
+                Delay::from_numer_denom_ms(120, 1),
+            ),
+        ];
+
+        {
+            let mut encoder = GifEncoder::new(&mut buf);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            encoder.encode_frames(frames).expect("GIF encode failed");
+        }
+
+        let media = decode_full_from_bytes(&buf, "gif", 8192).expect("full GIF decode failed");
+
+        match media {
+            DecodedMedia::Animated(frames) => {
+                assert_eq!(frames.len(), 2);
+                assert!(frames.iter().all(|f| f.delay_ms >= 20));
+                assert!(frames
+                    .iter()
+                    .all(|f| f.image.width == 2 && f.image.height == 2));
+                assert!(frames.iter().all(|f| f.image.rgba.len() == 16));
+            }
+            DecodedMedia::Static(_) => panic!("expected an animated GIF decode result"),
+        }
+    }
+}

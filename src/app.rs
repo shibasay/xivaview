@@ -9,14 +9,18 @@ use crate::config::{save_config, AppConfig};
 use crate::fs_win::{
     get_logical_drives, list_folder_media, open_with_default_app, reveal_in_explorer,
 };
+use crate::image_manager::{ImageManager, ImageStatus};
 use crate::model::{
     filter_entries, format_file_size, sort_entries, BrowseLocation, MediaEntry, MediaKind,
 };
 use crate::thumb_manager::ThumbManager;
 use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
-use crate::ui::thumb_grid::{calc_columns, fit_rect, render_thumb_grid, GridAction};
+use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
 use crate::ui::toolbar::{render_toolbar, ToolbarAction};
+use crate::ui::viewer::{
+    render_viewer, ViewerAction, ViewerChromeOptions, ViewerState,
+};
 
 /// Gap between neighbouring cards used when computing the grid layout.
 const GRID_SPACING: f32 = 8.0;
@@ -57,6 +61,12 @@ pub struct ViXApp {
     pub last_grid_columns: usize,
     /// Asynchronous thumbnail pipeline & cache manager.
     pub thumb_manager: ThumbManager,
+    /// Asynchronous full-resolution image, ±2 prefetch & EXIF manager.
+    pub image_manager: ImageManager,
+    /// View state for the main in-window image viewer.
+    pub main_viewer_state: ViewerState,
+    /// View state for the detached viewer window.
+    pub detached_viewer_state: ViewerState,
 }
 
 impl ViXApp {
@@ -93,7 +103,10 @@ impl ViXApp {
             detached_entry: None,
             detached_pos: None,
             last_grid_columns: 1,
-            thumb_manager: ThumbManager::new(ctx),
+            thumb_manager: ThumbManager::new(ctx.clone()),
+            image_manager: ImageManager::new(ctx),
+            main_viewer_state: ViewerState::default(),
+            detached_viewer_state: ViewerState::default(),
         };
 
         if let Some(location) = initial_location {
@@ -121,6 +134,7 @@ impl ViXApp {
         match result {
             Ok(entries) => {
                 self.thumb_manager.on_location_changed();
+                self.image_manager.on_location_changed();
                 self.entries = entries;
                 sort_entries(
                     &mut self.entries,
@@ -190,6 +204,7 @@ impl ViXApp {
             self.tree_state.invalidate_dir(path);
         }
         self.thumb_manager.on_location_changed();
+        self.image_manager.on_location_changed();
 
         self.navigate_to(location, false);
     }
@@ -569,8 +584,13 @@ impl ViXApp {
     }
 
     fn render_ui(&mut self, ctx: &egui::Context) {
-        self.render_toolbar_panel(ctx);
-        self.render_status_panel(ctx);
+        let hide_browser_chrome =
+            self.in_window_viewer && self.main_viewer_state.is_fullscreen;
+
+        if !hide_browser_chrome {
+            self.render_toolbar_panel(ctx);
+            self.render_status_panel(ctx);
+        }
 
         if self.in_window_viewer {
             self.render_viewer_central_panel(ctx);
@@ -667,54 +687,71 @@ impl ViXApp {
 
     fn render_viewer_central_panel(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_gray(20))
-                    .inner_margin(egui::Margin::same(10)),
-            )
+            .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
             .show(ctx, |ui| {
                 let selected_pos = self.selected_filtered_pos.unwrap_or(0);
                 let total = self.filtered_indices.len();
+                let display_idx = if total == 0 { 0 } else { selected_pos + 1 };
+                let index_display = format!("({}/{})", display_idx, total);
 
-                ui.horizontal(|ui| {
-                    if ui.button("← 一覧へ戻る (Esc)").clicked() {
-                        self.in_window_viewer = false;
-                    }
-
-                    ui.separator();
-
-                    let title = self
-                        .selected_entry()
-                        .map(|entry| entry.name.clone())
-                        .unwrap_or_else(|| "(なし)".to_string());
-                    let display_idx = if total == 0 { 0 } else { selected_pos + 1 };
-                    ui.label(format!("{}  ({}/{})", title, display_idx, total));
-
-                    ui.separator();
-
-                    if ui.button("◀ 前へ").clicked() {
-                        self.goto_prev_image();
-                    }
-                    if ui.button("次へ ▶").clicked() {
-                        self.goto_next_image();
-                    }
-
-                    ui.separator();
-
-                    if ui.button("別ウィンドウで開く").clicked() {
-                        self.open_detached(selected_pos);
-                        self.in_window_viewer = false;
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.separator();
                 let entry_copy = self.selected_entry().cloned();
-                let tex_info = entry_copy
+                if entry_copy.is_some() {
+                    self.image_manager.prefetch_neighbors(
+                        &self.entries,
+                        &self.filtered_indices,
+                        selected_pos,
+                    );
+                }
+
+                let metadata = entry_copy
+                    .as_ref()
+                    .and_then(|e| self.image_manager.request_or_get_metadata(e).cloned());
+                let fallback_thumb = entry_copy
                     .as_ref()
                     .and_then(|e| self.thumb_manager.get_ready_texture(&e.source))
                     .map(|t| (t.id(), t.size_vec2()));
-                render_viewer_canvas(ui, entry_copy.as_ref(), tex_info);
+                let full_status = match entry_copy.as_ref() {
+                    Some(e) => self.image_manager.request_or_get(e),
+                    None => ImageStatus::Loading,
+                };
+
+                let chrome = ViewerChromeOptions {
+                    is_detached: false,
+                    index_display: &index_display,
+                };
+
+                let actions = render_viewer(
+                    ui,
+                    ctx,
+                    &mut self.main_viewer_state,
+                    entry_copy.as_ref(),
+                    full_status,
+                    fallback_thumb,
+                    metadata.as_ref(),
+                    &chrome,
+                );
+
+                for action in actions {
+                    match action {
+                        ViewerAction::Close => {
+                            if self.main_viewer_state.is_fullscreen {
+                                self.main_viewer_state.is_fullscreen = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            }
+                            self.in_window_viewer = false;
+                        }
+                        ViewerAction::Prev => self.goto_prev_image(),
+                        ViewerAction::Next => self.goto_next_image(),
+                        ViewerAction::PopOutDetached => {
+                            if self.main_viewer_state.is_fullscreen {
+                                self.main_viewer_state.is_fullscreen = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            }
+                            self.open_detached(selected_pos);
+                            self.in_window_viewer = false;
+                        }
+                    }
+                }
             });
     }
 
@@ -736,6 +773,9 @@ impl ViXApp {
 
         if self.config.show_right_pane {
             let selected_entry = self.selected_entry().cloned();
+            let metadata = selected_entry
+                .as_ref()
+                .and_then(|e| self.image_manager.request_or_get_metadata(e).cloned());
             let preview_resp = egui::SidePanel::right("right_preview_panel")
                 .default_width(self.config.right_pane_width)
                 .resizable(true)
@@ -745,7 +785,12 @@ impl ViXApp {
                         let preview_tex = selected_entry
                             .as_ref()
                             .and_then(|e| self.thumb_manager.get_ready_texture(&e.source));
-                        render_preview_pane(ui, selected_entry.as_ref(), preview_tex)
+                        render_preview_pane(
+                            ui,
+                            selected_entry.as_ref(),
+                            preview_tex,
+                            metadata.as_ref(),
+                        )
                     };
                     self.handle_preview_actions(actions, ctx);
                 });
@@ -785,48 +830,68 @@ impl ViXApp {
                 .with_inner_size([1000.0, 750.0]),
             |ctx, _class| {
                 if ctx.input(|input| input.viewport().close_requested()) {
+                    self.detached_viewer_state.is_fullscreen = false;
                     self.close_detached_viewer();
                     return;
                 }
 
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(egui::Color32::from_gray(20))
-                            .inner_margin(egui::Margin::same(10)),
-                    )
+                    .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
                     .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            let entry_label = self
-                                .detached_current_entry()
-                                .map(|entry| entry.name.clone())
-                                .unwrap_or_else(|| "(なし)".to_string());
-                            ui.label(entry_label);
+                        let total = self.filtered_indices.len();
+                        let index_display = match self.detached_pos {
+                            Some(p) if total > 0 => format!("({}/{})", p + 1, total),
+                            _ => String::new(),
+                        };
 
-                            ui.separator();
+                        if let Some(pos) = self.detached_pos {
+                            self.image_manager.prefetch_neighbors(
+                                &self.entries,
+                                &self.filtered_indices,
+                                pos,
+                            );
+                        }
 
-                            if ui.button("◀ 前へ").clicked() {
-                                self.detached_goto_prev();
-                            }
-                            if ui.button("次へ ▶").clicked() {
-                                self.detached_goto_next();
-                            }
-
-                            ui.separator();
-
-                            if ui.button("閉じる").clicked() {
-                                self.close_detached_viewer();
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
                         let entry_copy = self.detached_current_entry().cloned();
-                        let tex_info = entry_copy
+                        let metadata = entry_copy
+                            .as_ref()
+                            .and_then(|e| self.image_manager.request_or_get_metadata(e).cloned());
+                        let fallback_thumb = entry_copy
                             .as_ref()
                             .and_then(|e| self.thumb_manager.get_ready_texture(&e.source))
                             .map(|t| (t.id(), t.size_vec2()));
-                        render_viewer_canvas(ui, entry_copy.as_ref(), tex_info);
+                        let full_status = match entry_copy.as_ref() {
+                            Some(e) => self.image_manager.request_or_get(e),
+                            None => ImageStatus::Loading,
+                        };
+
+                        let chrome = ViewerChromeOptions {
+                            is_detached: true,
+                            index_display: &index_display,
+                        };
+
+                        let actions = render_viewer(
+                            ui,
+                            ctx,
+                            &mut self.detached_viewer_state,
+                            entry_copy.as_ref(),
+                            full_status,
+                            fallback_thumb,
+                            metadata.as_ref(),
+                            &chrome,
+                        );
+
+                        for action in actions {
+                            match action {
+                                ViewerAction::Close => {
+                                    self.detached_viewer_state.is_fullscreen = false;
+                                    self.close_detached_viewer();
+                                }
+                                ViewerAction::Prev => self.detached_goto_prev(),
+                                ViewerAction::Next => self.detached_goto_next(),
+                                ViewerAction::PopOutDetached => {}
+                            }
+                        }
                     });
             },
         );
@@ -836,61 +901,15 @@ impl ViXApp {
 impl eframe::App for ViXApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.thumb_manager.poll_results(ctx);
+        self.image_manager.poll_results(ctx);
         self.capture_window_size(ctx);
-        self.handle_hotkeys(ctx);
+        if !self.in_window_viewer {
+            self.handle_hotkeys(ctx);
+        }
         self.render_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = save_config(&self.config);
-    }
-}
-
-fn render_viewer_canvas(
-    ui: &mut egui::Ui,
-    entry: Option<&MediaEntry>,
-    tex_info: Option<(egui::TextureId, egui::Vec2)>,
-) {
-    if let Some((tex_id, tex_size)) = tex_info {
-        let available = ui.available_rect_before_wrap().shrink(12.0);
-        let draw_rect = fit_rect(available, tex_size);
-        ui.painter().image(
-            tex_id,
-            draw_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-        return;
-    }
-
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.35).max(16.0));
-        if let Some(entry) = entry {
-            ui.colored_label(
-                egui::Color32::LIGHT_BLUE,
-                format!(
-                    "{} · {}",
-                    kind_badge(entry.kind),
-                    format_file_size(entry.size)
-                ),
-            );
-            ui.add_space(8.0);
-            ui.heading(&entry.name);
-            ui.add_space(8.0);
-            ui.colored_label(
-                egui::Color32::GRAY,
-                "高精細デコード表示は Phase 3 で実装予定",
-            );
-        } else {
-            ui.colored_label(egui::Color32::GRAY, "表示する項目がありません");
-        }
-    });
-}
-
-fn kind_badge(kind: MediaKind) -> &'static str {
-    match kind {
-        MediaKind::Image => "IMG",
-        MediaKind::Video => "VIDEO",
-        MediaKind::Archive => "ZIP",
     }
 }

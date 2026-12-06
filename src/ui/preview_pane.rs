@@ -1,5 +1,6 @@
 //! Right-hand preview and metadata pane for `ViXmodoki`.
 
+use crate::exif_info::ImageMetadata;
 use crate::model::{format_file_size, MediaEntry, MediaKind};
 use crate::ui::thumb_grid::fit_rect;
 
@@ -31,6 +32,7 @@ pub fn render_preview_pane(
     ui: &mut egui::Ui,
     entry: Option<&MediaEntry>,
     preview_texture: Option<&egui::TextureHandle>,
+    metadata: Option<&ImageMetadata>,
 ) -> Vec<PreviewAction> {
     let mut actions: Vec<PreviewAction> = Vec::new();
 
@@ -52,7 +54,7 @@ pub fn render_preview_pane(
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| render_metadata(ui, entry));
+        .show(ui, |ui| render_metadata(ui, entry, metadata));
 
     actions
 }
@@ -132,13 +134,16 @@ fn render_action_buttons(
     });
 }
 
-fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry) {
+fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry, metadata: Option<&ImageMetadata>) {
     egui::Grid::new("preview_meta_grid")
         .num_columns(2)
         .striped(true)
         .show(ui, |ui| {
             meta_row(ui, "名前", &entry.name);
             meta_row(ui, "種別", kind_label(entry.kind));
+            if let Some((w, h)) = metadata.and_then(|m| m.dimensions) {
+                meta_row(ui, "解像度", &format!("{} × {} px", w, h));
+            }
             meta_row(
                 ui,
                 "拡張子",
@@ -152,6 +157,32 @@ fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry) {
             meta_row(ui, "更新日時", &format_modified(entry.modified_unix));
             meta_row(ui, "パス", &entry.source.display_path());
         });
+
+    if entry.kind == MediaKind::Image {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading("EXIF 情報");
+        ui.add_space(4.0);
+
+        match metadata {
+            None => {
+                ui.colored_label(MUTED_TEXT, "読み込み中...");
+            }
+            Some(meta) if meta.exif_fields.is_empty() => {
+                ui.colored_label(MUTED_TEXT, "EXIF 情報なし");
+            }
+            Some(meta) => {
+                egui::Grid::new("preview_exif_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (label, value) in &meta.exif_fields {
+                            meta_row(ui, label, value);
+                        }
+                    });
+            }
+        }
+    }
 }
 
 fn meta_row(ui: &mut egui::Ui, label: &str, value: &str) {
