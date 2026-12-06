@@ -34,7 +34,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             fonts::configure_japanese_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(app::ViXApp::new(cfg, cc.egui_ctx.clone())))
+            Ok(Box::new(app::XiVaViewApp::new(cfg, cc.egui_ctx.clone())))
         }),
     )
 }

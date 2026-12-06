@@ -148,7 +148,7 @@ pub fn render_file_dialog(
     let screen_rect = ctx.screen_rect();
 
     // Dimmed backdrop absorbing clicks behind the modal dialog.
-    egui::Area::new(egui::Id::new("vix_file_dialog_backdrop"))
+    egui::Area::new(egui::Id::new("file_dialog_backdrop"))
         .interactable(true)
         .order(egui::Order::Middle)
         .fixed_pos(screen_rect.min)
@@ -178,7 +178,7 @@ pub fn render_file_dialog(
     };
 
     egui::Window::new(title)
-        .id(egui::Id::new("vix_file_dialog_window"))
+        .id(egui::Id::new("file_dialog_window"))
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)

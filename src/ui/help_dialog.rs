@@ -2,8 +2,8 @@
 
 use egui::{Color32, Context, Id, Order, RichText, ScrollArea};
 
-const HELP_BACKDROP_ID: &str = "vix_help_dialog_backdrop";
-const HELP_WINDOW_ID: &str = "vix_help_dialog_window";
+const HELP_BACKDROP_ID: &str = "help_dialog_backdrop";
+const HELP_WINDOW_ID: &str = "help_dialog_window";
 const HELP_SCROLL_MAX_HEIGHT: f32 = 460.0;
 
 /// Returns `(section_title, &[(shortcut_label, description)])` pairs for the help dialog.

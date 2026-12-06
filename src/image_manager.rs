@@ -110,7 +110,7 @@ impl ImageManager {
             let ctx = ctx.clone();
 
             let handle = thread::Builder::new()
-                .name(format!("vix-image-{}", i))
+                .name(format!("image-{}", i))
                 .spawn(move || image_worker_loop(&queue, &shutdown, &generation, &result_tx, &ctx))
                 .expect("failed to spawn image worker thread");
             image_workers.push(handle);
@@ -118,7 +118,7 @@ impl ImageManager {
 
         let meta_ctx = ctx.clone();
         let meta_worker = thread::Builder::new()
-            .name("vix-exif".to_string())
+            .name("exif".to_string())
             .spawn(move || {
                 let _guard = ComStaGuard::init();
                 while let Ok(job) = meta_job_rx.recv() {

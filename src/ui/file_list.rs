@@ -1,4 +1,4 @@
-//! Virtualized file list pane (ViX style) showing full file names, local
+//! Virtualized file list pane showing full file names, local
 //! modified dates, file sizes, sortable column headers, and Explorer actions.
 
 use std::path::Path;

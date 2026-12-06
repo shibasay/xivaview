@@ -93,7 +93,7 @@ impl ThumbManager {
             let ctx = ctx.clone();
 
             let handle = std::thread::Builder::new()
-                .name(format!("vix-thumb-{}", i))
+                .name(format!("thumb-{}", i))
                 .spawn(move || {
                     worker_main(
                         &work_queue,

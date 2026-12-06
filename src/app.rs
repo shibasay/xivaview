@@ -1,6 +1,6 @@
 //! Application shell for `XiVaView`.
 //!
-//! [`ViXApp`] owns all mutable browser state and implements [`eframe::App`].
+//! [`XiVaViewApp`] owns all mutable browser state and implements [`eframe::App`].
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +39,7 @@ use crate::ui::viewer::{
 const GRID_SPACING: f32 = 8.0;
 
 /// Holds all state and wires together the UI modules.
-pub struct ViXApp {
+pub struct XiVaViewApp {
     /// Persisted user settings.
     pub config: AppConfig,
     /// State of the left-hand folder tree.
@@ -92,7 +92,7 @@ pub struct ViXApp {
     pub pending_scroll_to_selection: bool,
 }
 
-impl ViXApp {
+impl XiVaViewApp {
     /// Builds a fresh application instance from `config`.
     pub fn new(config: AppConfig, ctx: egui::Context) -> Self {
         let tree_state = FolderTreeState::new(get_logical_drives());
@@ -1639,7 +1639,7 @@ impl ViXApp {
     }
 }
 
-impl eframe::App for ViXApp {
+impl eframe::App for XiVaViewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.thumb_manager.poll_results(ctx);
         self.image_manager.poll_results(ctx);

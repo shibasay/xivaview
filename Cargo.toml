@@ -2,7 +2,7 @@
 name = "xivaview"
 version = "1.0.0"
 edition = "2024"
-description = "Lightweight native Windows image browser and viewer (ViX-inspired)"
+description = "Lightweight native Windows image browser and viewer"
 
 [dependencies]
 eframe = "0.31"
