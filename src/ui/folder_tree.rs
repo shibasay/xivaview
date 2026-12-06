@@ -171,12 +171,16 @@ pub fn render_folder_tree(
     current_location: Option<&BrowseLocation>,
 ) -> Vec<FolderTreeAction> {
     let mut actions: Vec<FolderTreeAction> = Vec::new();
+    let top_pane_max_height = (ui.available_height() * 0.45).max(80.0);
 
+    ui.add_space(4.0);
+
+    // ---- Favorites & recent folders (fixed above the scrollable tree) -----
     egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
+        .id_salt("favorites_pane_scroll")
+        .max_height(top_pane_max_height)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.add_space(4.0);
-
             // ---- Favorites ------------------------------------------------
             egui::CollapsingHeader::new("お気に入り")
                 .default_open(true)
@@ -185,25 +189,8 @@ pub fn render_folder_tree(
                         ui.colored_label(MUTED_TEXT, "（未登録）");
                     } else {
                         for favorite in config.favorites.clone() {
-                            ui.horizontal(|ui| {
-                                let active = is_active(current_location, &favorite);
-                                let label = label_for_path(&favorite);
-                                let response = ui
-                                    .selectable_label(active, &label)
-                                    .on_hover_text(favorite.display().to_string());
-                                if response.clicked() {
-                                    actions.push(FolderTreeAction::Navigate(location_for_path(
-                                        &favorite,
-                                    )));
-                                }
-                                if ui
-                                    .small_button("×")
-                                    .on_hover_text("お気に入りから外す")
-                                    .clicked()
-                                {
-                                    actions.push(FolderTreeAction::ToggleFavorite(favorite));
-                                }
-                            });
+                            let active = is_active(current_location, &favorite);
+                            render_favorite_row(ui, &favorite, active, &mut actions);
                         }
                     }
                 });
@@ -227,9 +214,15 @@ pub fn render_folder_tree(
                         }
                     }
                 });
+        });
 
-            ui.separator();
+    ui.separator();
 
+    // ---- Scrollable drives tree -------------------------------------------
+    egui::ScrollArea::vertical()
+        .id_salt("folder_tree_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             // ---- Drives ---------------------------------------------------
             let mut drives_header = egui::CollapsingHeader::new("PC / ドライブ").default_open(true);
             if state.scroll_to_path.is_some() {
@@ -276,6 +269,52 @@ fn label_for_path(path: &Path) -> String {
             .unwrap_or_else(|| path.display().to_string()),
         _ => path.display().to_string(),
     }
+}
+
+/// Renders a single favorite row: the folder label fills the available width
+/// while the "×" remove button stays pinned to the far right edge of the pane.
+/// Returns the `(label_response, remove_response)` for introspection.
+fn render_favorite_row(
+    ui: &mut egui::Ui,
+    favorite: &Path,
+    active: bool,
+    actions: &mut Vec<FolderTreeAction>,
+) -> (egui::Response, egui::Response) {
+    let row_width = ui.available_width().max(0.0);
+    let row_height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_width, row_height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let remove_response = ui
+                .small_button("×")
+                .on_hover_text("お気に入りから外す");
+            if remove_response.clicked() {
+                actions.push(FolderTreeAction::ToggleFavorite(favorite.to_path_buf()));
+            }
+
+            let label = label_for_path(favorite);
+            let label_response = ui
+                .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let resp = ui
+                        .add(
+                            egui::Button::new(&label)
+                                .frame(false)
+                                .truncate()
+                                .selected(active),
+                        )
+                        .on_hover_text(favorite.display().to_string());
+                    if resp.clicked() {
+                        actions.push(FolderTreeAction::Navigate(location_for_path(favorite)));
+                    }
+                    resp
+                })
+                .inner;
+
+            (label_response, remove_response)
+        },
+    )
+    .inner
 }
 
 fn render_drive_node(
@@ -479,6 +518,203 @@ mod tests {
             Path::new(r"C:\Pictures\A"),
             Path::new(r"C:\Pictures\B")
         ));
+    }
+
+    #[test]
+    fn favorite_row_keeps_remove_button_right_aligned() {
+        let ctx = egui::Context::default();
+        let short_path = Path::new(r"C:\Pics");
+        let long_path =
+            Path::new(r"C:\VeryLongFolderNameThatExceedsTheLeftPaneWidthByALot_0123456789");
+
+        let short_capture = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let long_capture = std::rc::Rc::new(std::cell::RefCell::new(None));
+
+        let mut frames = 0;
+        let short_c = std::rc::Rc::clone(&short_capture);
+        let long_c = std::rc::Rc::clone(&long_capture);
+
+        while frames < 2 {
+            frames += 1;
+            let short_c = std::rc::Rc::clone(&short_c);
+            let long_c = std::rc::Rc::clone(&long_c);
+            let _ = ctx.run(egui::RawInput::default(), move |ctx| {
+                egui::SidePanel::left("left_tree_panel")
+                    .exact_width(240.0)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut actions: Vec<FolderTreeAction> = Vec::new();
+                                egui::CollapsingHeader::new("お気に入り")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        let (label, remove) = render_favorite_row(
+                                            ui,
+                                            &short_path,
+                                            false,
+                                            &mut actions,
+                                        );
+                                        *short_c.borrow_mut() = Some((label.rect, remove.rect));
+
+                                        let long_c = std::rc::Rc::clone(&long_c);
+                                        let (label, remove) = render_favorite_row(
+                                            ui,
+                                            &long_path,
+                                            false,
+                                            &mut actions,
+                                        );
+                                        *long_c.borrow_mut() = Some((label.rect, remove.rect));
+                                    });
+                            });
+                    });
+            });
+        }
+
+        let (short_label, short_remove) = short_capture.borrow().unwrap();
+        let (long_label, long_remove) = long_capture.borrow().unwrap();
+
+        // Short name: remove button pinned to the right edge, clear of the label.
+        assert!(short_remove.right() <= 240.0);
+        assert!(short_remove.right() >= 200.0); // right edge of available row width
+        assert!(short_remove.left() > short_label.right() + 20.0);
+
+        // Long name: right edges stay aligned with the short row.
+        let row_available_right = short_remove.right();
+        assert!((short_remove.right() - long_remove.right()).abs() <= 2.0);
+        assert!((long_remove.right() - row_available_right).abs() <= 2.0);
+        assert!(long_remove.right() <= 240.0);
+        assert!(long_label.right() <= long_remove.left());
+
+        // Single-row layout for both.
+        assert!((short_label.center().y - short_remove.center().y).abs() < 2.0);
+        assert!((long_label.center().y - long_remove.center().y).abs() < 2.0);
+        assert!(short_remove.height() < 40.0);
+        assert!(long_remove.height() < 40.0);
+    }
+
+
+
+    #[test]
+    fn favorites_stay_fixed_when_folder_tree_scrolls() {
+        fn find_text_y(shape: &egui::Shape, needle: &str) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    if text_shape.galley.text() == needle {
+                        Some(text_shape.pos.y)
+                    } else {
+                        None
+                    }
+                }
+                egui::Shape::Vec(children) => {
+                    children.iter().find_map(|child| find_text_y(child, needle))
+                }
+                _ => None,
+            }
+        }
+
+        fn find_text_y_in_output(output: &egui::FullOutput, needle: &str) -> Option<f32> {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| find_text_y(&clipped.shape, needle))
+        }
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(300.0, 260.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut config = AppConfig::default();
+        config.favorites = vec![
+            PathBuf::from(r"C:\FavAlpha"),
+            PathBuf::from(r"C:\FavBeta"),
+        ];
+        config.recent_folders = vec![PathBuf::from(r"C:\RecentOne")];
+
+        let root = PathBuf::from(r"C:\");
+        let children: Vec<TreeEntry> = (0..40)
+            .map(|i| {
+                let name = format!("Child_{i:02}");
+                TreeEntry {
+                    path: root.join(&name),
+                    name,
+                    is_archive: false,
+                }
+            })
+            .collect();
+
+        let mut state = FolderTreeState::new(vec![DriveInfo {
+            name: "Local Disk (C:)".to_string(),
+            path: root.clone(),
+            kind_label: "Fixed",
+        }]);
+        state.expanded.insert(root.clone());
+        state.children_cache.insert(root, children);
+
+        let mut time_sec = 0.0_f64;
+        let mut run_frame = |state: &mut FolderTreeState| {
+            time_sec += 0.5;
+            let mut input = raw_input.clone();
+            input.time = Some(time_sec);
+            ctx.run(input, |ctx| {
+                egui::SidePanel::left("left_tree_panel")
+                    .exact_width(240.0)
+                    .show(ctx, |ui| {
+                        let _ = render_folder_tree(ui, state, &config, None);
+                    });
+            })
+        };
+
+        // Initial frames before scrolling the folder tree.
+        let _ = run_frame(&mut state);
+        let before = run_frame(&mut state);
+        let fav_y_before = find_text_y_in_output(&before, "FavAlpha")
+            .expect("FavAlpha should be rendered before scrolling");
+        let recent_y_before = find_text_y_in_output(&before, "最近のフォルダ")
+            .expect("最近のフォルダ header should be rendered before scrolling");
+        let child0_y_before = find_text_y_in_output(&before, "Child_00")
+            .expect("Child_00 should be rendered before scrolling");
+        assert!(
+            find_text_y_in_output(&before, "Child_35").is_none(),
+            "Child_35 should start off-screen before scrolling"
+        );
+
+        // Trigger scrolling inside the folder tree to Child_35 and advance frames
+        // enough for ScrollArea's scroll_to_me animation to settle.
+        state.scroll_to_path = Some(PathBuf::from(r"C:\Child_35"));
+        let _ = run_frame(&mut state);
+        let _ = run_frame(&mut state);
+        let after = run_frame(&mut state);
+
+        let fav_y_after = find_text_y_in_output(&after, "FavAlpha")
+            .expect("FavAlpha should remain rendered after scrolling");
+        let recent_y_after = find_text_y_in_output(&after, "最近のフォルダ")
+            .expect("最近のフォルダ header should remain rendered after scrolling");
+        let child35_y_after = find_text_y_in_output(&after, "Child_35");
+        assert!(
+            child35_y_after.is_some(),
+            "Child_35 should be scrolled into view"
+        );
+        let child0_scrolled_away_or_up = find_text_y_in_output(&after, "Child_00")
+            .map(|y| y < child0_y_before - 50.0)
+            .unwrap_or(true);
+        assert!(
+            child0_scrolled_away_or_up,
+            "folder tree did not scroll Child_00 upward/off-screen (before={child0_y_before})"
+        );
+        assert!(
+            (fav_y_after - fav_y_before).abs() < 0.5,
+            "favorites moved when tree scrolled: before={fav_y_before}, after={fav_y_after}"
+        );
+        assert!(
+            (recent_y_after - recent_y_before).abs() < 0.5,
+            "recent folders header moved when tree scrolled: before={recent_y_before}, after={recent_y_after}"
+        );
     }
 
     #[test]
