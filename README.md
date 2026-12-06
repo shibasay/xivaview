@@ -68,3 +68,9 @@ cargo build --release
 ```
 
 生成先: `target\release\xivaview.exe`
+
+---
+
+## 謝辞
+
+本アプリの UI 設計（4 ペイン構成）は、Windows 用フリーウェア画像ビューア **ViX** に着想を得ています。素晴らしいソフトウェアを開発・公開されている作者の方に感謝します。
