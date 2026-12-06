@@ -1,0 +1,196 @@
+//! Top toolbar for `ViXmodoki`.
+
+use crate::model::{SortKey, SortOrder};
+
+/// Actions produced by the toolbar UI.
+#[derive(Debug, Clone)]
+pub enum ToolbarAction {
+    /// Move back one step in the navigation history.
+    GoBack,
+    /// Move forward one step in the navigation history.
+    GoForward,
+    /// Move to the parent of the current location.
+    GoUp,
+    /// Reload the current location from disk.
+    Refresh,
+    /// Navigate to the user-supplied path (pressed with Enter).
+    NavigateToPath(String),
+    /// Toggle the favorite flag of the current location.
+    ToggleFavorite,
+    /// The user changed the sort key or direction.
+    SortChanged,
+    /// The user changed the filter query.
+    FilterChanged,
+    /// The user toggled the visibility of the right pane.
+    ToggleRightPane,
+}
+
+/// Renders the toolbar and returns every action triggered by the user.
+#[allow(clippy::too_many_arguments)]
+pub fn render_toolbar(
+    ui: &mut egui::Ui,
+    path_input: &mut String,
+    can_back: bool,
+    can_forward: bool,
+    can_up: bool,
+    is_favorite: bool,
+    sort_key: &mut SortKey,
+    sort_order: &mut SortOrder,
+    filter_query: &mut String,
+    thumb_size: &mut f32,
+    show_right_pane: &mut bool,
+) -> Vec<ToolbarAction> {
+    let mut actions: Vec<ToolbarAction> = Vec::new();
+
+    ui.horizontal_wrapped(|ui| {
+        // ---- Navigation ---------------------------------------------------
+        if ui
+            .add_enabled(can_back, egui::Button::new("◀"))
+            .on_hover_text("戻る (Alt+Left)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::GoBack);
+        }
+        if ui
+            .add_enabled(can_forward, egui::Button::new("▶"))
+            .on_hover_text("進む (Alt+Right)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::GoForward);
+        }
+        if ui
+            .add_enabled(can_up, egui::Button::new("▲"))
+            .on_hover_text("親フォルダへ (Backspace)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::GoUp);
+        }
+        if ui
+            .button("⟳")
+            .on_hover_text("現在のフォルダを再読み込み (F5)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::Refresh);
+        }
+
+        ui.separator();
+
+        // ---- Path input ---------------------------------------------------
+        let path_resp = ui.add(
+            egui::TextEdit::singleline(path_input)
+                .desired_width(280.0)
+                .hint_text("パスを入力して Enter..."),
+        );
+        if path_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            actions.push(ToolbarAction::NavigateToPath(path_input.clone()));
+        }
+
+        // ---- Favorites ----------------------------------------------------
+        let favorite_label = if is_favorite { "★" } else { "☆" };
+        if ui
+            .button(favorite_label)
+            .on_hover_text(if is_favorite {
+                "お気に入りから外す"
+            } else {
+                "お気に入りに追加"
+            })
+            .clicked()
+        {
+            actions.push(ToolbarAction::ToggleFavorite);
+        }
+
+        ui.separator();
+
+        // ---- Sorting ------------------------------------------------------
+        egui::ComboBox::from_id_salt("sort_key")
+            .selected_text(sort_key_label(*sort_key))
+            .show_ui(ui, |ui| {
+                for (label, key) in [
+                    ("名前", SortKey::Name),
+                    ("更新日時", SortKey::Modified),
+                    ("サイズ", SortKey::Size),
+                    ("拡張子", SortKey::Extension),
+                ] {
+                    if ui.selectable_value(sort_key, key, label).changed() {
+                        actions.push(ToolbarAction::SortChanged);
+                    }
+                }
+            });
+
+        let order_label = if *sort_order == SortOrder::Asc {
+            "↑"
+        } else {
+            "↓"
+        };
+        if ui
+            .button(order_label)
+            .on_hover_text(if *sort_order == SortOrder::Asc {
+                "昇順 → 降順"
+            } else {
+                "降順 → 昇順"
+            })
+            .clicked()
+        {
+            *sort_order = if *sort_order == SortOrder::Asc {
+                SortOrder::Desc
+            } else {
+                SortOrder::Asc
+            };
+            actions.push(ToolbarAction::SortChanged);
+        }
+
+        ui.separator();
+
+        // ---- Filter -------------------------------------------------------
+        if ui
+            .add(
+                egui::TextEdit::singleline(filter_query)
+                    .hint_text("フィルタ...")
+                    .desired_width(130.0),
+            )
+            .changed()
+        {
+            actions.push(ToolbarAction::FilterChanged);
+        }
+        if ui
+            .button("×")
+            .on_hover_text("フィルタをクリア")
+            .clicked()
+            && !filter_query.is_empty()
+        {
+            filter_query.clear();
+            actions.push(ToolbarAction::FilterChanged);
+        }
+
+        ui.separator();
+
+        // ---- View ---------------------------------------------------------
+        ui.add(egui::Slider::new(thumb_size, 80.0..=280.0).show_value(false))
+            .on_hover_text("サムネイルサイズ");
+
+        let pane_label = if *show_right_pane {
+            "詳細パネル: ON"
+        } else {
+            "詳細パネル: OFF"
+        };
+        if ui
+            .button(pane_label)
+            .on_hover_text("詳細パネルの表示を切り替える")
+            .clicked()
+        {
+            *show_right_pane = !*show_right_pane;
+            actions.push(ToolbarAction::ToggleRightPane);
+        }
+    });
+
+    actions
+}
+
+fn sort_key_label(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "名前",
+        SortKey::Modified => "更新日時",
+        SortKey::Size => "サイズ",
+        SortKey::Extension => "拡張子",
+    }
+}

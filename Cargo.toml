@@ -1,0 +1,28 @@
+[package]
+name = "vixmodoki"
+version = "0.2.0"
+edition = "2024"
+description = "Lightweight native Windows image browser and viewer (ViX-inspired)"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

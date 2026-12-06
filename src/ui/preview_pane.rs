@@ -1,0 +1,208 @@
+//! Right-hand preview and metadata pane for `ViXmodoki`.
+
+use crate::model::{format_file_size, MediaEntry, MediaKind};
+
+/// Muted label colour.
+const MUTED_TEXT: egui::Color32 = egui::Color32::GRAY;
+/// Placeholder card colour.
+const CARD_FILL: egui::Color32 = egui::Color32::from_gray(38);
+/// Card border colour.
+const CARD_BORDER: egui::Color32 = egui::Color32::from_gray(64);
+/// Height reserved for the preview placeholder.
+const PREVIEW_CARD_HEIGHT: f32 = 200.0;
+
+/// Actions produced by the preview pane.
+#[derive(Debug, Clone)]
+pub enum PreviewAction {
+    /// Open the entry inline (large viewer or archive).
+    OpenInWindow,
+    /// Open the entry in a separate window.
+    OpenDetached,
+    /// Hand the entry off to an external player.
+    OpenExternal,
+    /// Reveal the entry in Explorer.
+    RevealInExplorer,
+}
+
+/// Renders the preview pane for `entry` and returns every action triggered by
+/// the user.
+pub fn render_preview_pane(ui: &mut egui::Ui, entry: Option<&MediaEntry>) -> Vec<PreviewAction> {
+    let mut actions: Vec<PreviewAction> = Vec::new();
+
+    let Some(entry) = entry else {
+        ui.centered_and_justified(|ui| {
+            ui.colored_label(MUTED_TEXT, "項目を選択するとプレビューと詳細を表示します");
+        });
+        return actions;
+    };
+
+    render_preview_card(ui, entry);
+    ui.add_space(6.0);
+    render_action_buttons(ui, entry, &mut actions);
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.heading("メタデータ");
+    ui.add_space(4.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| render_metadata(ui, entry));
+
+    actions
+}
+
+fn render_preview_card(ui: &mut egui::Ui, entry: &MediaEntry) {
+    let desired = egui::vec2(ui.available_width(), PREVIEW_CARD_HEIGHT);
+    ui.allocate_ui_with_layout(desired, egui::Layout::top_down(egui::Align::Min), |ui| {
+        let rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), CARD_FILL);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, CARD_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.colored_label(
+                egui::Color32::LIGHT_BLUE,
+                egui::RichText::new(kind_badge(entry.kind)).strong(),
+            );
+            ui.separator();
+            ui.add(egui::Label::new(&entry.name).wrap());
+        });
+
+        ui.add_space(16.0);
+        ui.centered_and_justified(|ui| {
+            ui.colored_label(
+                MUTED_TEXT,
+                "サムネイル・高精細デコードは Phase 2/3 で統合",
+            );
+        });
+    });
+}
+
+fn render_action_buttons(
+    ui: &mut egui::Ui,
+    entry: &MediaEntry,
+    actions: &mut Vec<PreviewAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        match entry.kind {
+            MediaKind::Image => {
+                if ui.button("拡大表示 (Enter)").clicked() {
+                    actions.push(PreviewAction::OpenInWindow);
+                }
+                if ui.button("別ウィンドウで開く").clicked() {
+                    actions.push(PreviewAction::OpenDetached);
+                }
+            }
+            MediaKind::Video => {
+                if ui.button("外部プレイヤーで再生 (Enter)").clicked() {
+                    actions.push(PreviewAction::OpenExternal);
+                }
+            }
+            MediaKind::Archive => {
+                if ui.button("書庫を開く (Enter)").clicked() {
+                    actions.push(PreviewAction::OpenInWindow);
+                }
+            }
+        }
+
+        if entry.source.as_file_path().is_some() && ui.button("Explorer で表示").clicked() {
+            actions.push(PreviewAction::RevealInExplorer);
+        }
+    });
+}
+
+fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry) {
+    egui::Grid::new("preview_meta_grid")
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            meta_row(ui, "名前", &entry.name);
+            meta_row(ui, "種別", kind_label(entry.kind));
+            meta_row(
+                ui,
+                "拡張子",
+                if entry.extension.is_empty() {
+                    "-"
+                } else {
+                    &entry.extension
+                },
+            );
+            meta_row(ui, "サイズ", &format_file_size(entry.size));
+            meta_row(ui, "更新日時", &format_modified(entry.modified_unix));
+            meta_row(ui, "パス", &entry.source.display_path());
+        });
+}
+
+fn meta_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(label);
+    ui.add(egui::Label::new(value).wrap());
+    ui.end_row();
+}
+
+fn kind_badge(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "IMG",
+        MediaKind::Video => "VIDEO",
+        MediaKind::Archive => "ZIP",
+    }
+}
+
+fn kind_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "画像",
+        MediaKind::Video => "動画",
+        MediaKind::Archive => "書庫",
+    }
+}
+
+/// Formats a Unix timestamp as `YYYY-MM-DD HH:MM:SS` (UTC), or `"-"` when
+/// `unix_secs` is `0` (unknown) or negative.
+fn format_modified(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_string();
+    }
+
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year,
+        month,
+        day,
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    )
+}
+
+/// Converts days since the Unix epoch to a `(year, month, day)` civil date.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 {
+        z.div_euclid(146_097)
+    } else {
+        (z - 146_096).div_euclid(146_097)
+    };
+
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
+}

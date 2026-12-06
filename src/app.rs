@@ -1,0 +1,841 @@
+//! Application shell for `ViXmodoki`.
+//!
+//! [`ViXApp`] owns all mutable browser state and implements [`eframe::App`].
+
+use std::path::{Path, PathBuf};
+
+use crate::archive::list_archive_media;
+use crate::config::{save_config, AppConfig};
+use crate::fs_win::{
+    get_logical_drives, list_folder_media, open_with_default_app, reveal_in_explorer,
+};
+use crate::model::{
+    filter_entries, format_file_size, sort_entries, BrowseLocation, MediaEntry, MediaKind,
+};
+use crate::ui::folder_tree::{
+    location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState,
+};
+use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
+use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
+use crate::ui::toolbar::{render_toolbar, ToolbarAction};
+
+/// Gap between neighbouring cards used when computing the grid layout.
+const GRID_SPACING: f32 = 8.0;
+
+/// Holds all state and wires together the UI modules.
+pub struct ViXApp {
+    /// Persisted user settings.
+    pub config: AppConfig,
+    /// State of the left-hand folder tree.
+    pub tree_state: FolderTreeState,
+    /// Currently browsed folder or archive.
+    pub current_location: Option<BrowseLocation>,
+    /// Text buffer backing the toolbar path input.
+    pub path_input: String,
+    /// Navigation history behind the user.
+    pub back_stack: Vec<BrowseLocation>,
+    /// Navigation history ahead of the user.
+    pub forward_stack: Vec<BrowseLocation>,
+    /// Entries returned by the most recent listing operation.
+    pub entries: Vec<MediaEntry>,
+    /// Positions inside `entries` that survive the current filter.
+    pub filtered_indices: Vec<usize>,
+    /// Selected position inside `filtered_indices`.
+    pub selected_filtered_pos: Option<usize>,
+    /// Active filter query (case-insensitive substring match).
+    pub filter_query: String,
+    /// Text shown in the status bar.
+    pub status_message: String,
+    /// Whether the full-window image viewer is displayed.
+    pub in_window_viewer: bool,
+    /// Whether the detached viewer window should be shown.
+    pub detached_viewer_open: bool,
+    /// Snapshot of the entry currently shown in the detached viewer.
+    pub detached_entry: Option<MediaEntry>,
+    /// Position inside `filtered_indices` currently shown by the detached viewer.
+    pub detached_pos: Option<usize>,
+    /// Number of whole grid columns used by the last render pass.
+    pub last_grid_columns: usize,
+}
+
+impl ViXApp {
+    /// Builds a fresh application instance from `config`.
+    pub fn new(config: AppConfig) -> Self {
+        let tree_state = FolderTreeState::new(get_logical_drives());
+
+        let initial_location = config
+            .last_folder
+            .clone()
+            .filter(|p| p.exists())
+            .map(|p| location_for_path(&p))
+            .or_else(|| {
+                tree_state
+                    .drives
+                    .first()
+                    .map(|d| BrowseLocation::Folder(d.path.clone()))
+            });
+
+        let mut app = Self {
+            config,
+            tree_state,
+            current_location: None,
+            path_input: String::new(),
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            entries: Vec::new(),
+            filtered_indices: Vec::new(),
+            selected_filtered_pos: None,
+            filter_query: String::new(),
+            status_message: "ようこそ".to_string(),
+            in_window_viewer: false,
+            detached_viewer_open: false,
+            detached_entry: None,
+            detached_pos: None,
+            last_grid_columns: 1,
+        };
+
+        if let Some(location) = initial_location {
+            app.navigate_to(location, false);
+        }
+
+        app
+    }
+
+    /// Moves the browser to `loc`.
+    pub fn navigate_to(&mut self, loc: BrowseLocation, record_history: bool) {
+        if record_history {
+            if let Some(previous) = self.current_location.clone() {
+                self.back_stack.push(previous);
+            }
+            self.forward_stack.clear();
+        }
+
+        let path = loc.path().to_path_buf();
+        let result = match &loc {
+            BrowseLocation::Folder(_) => list_folder_media(&path),
+            BrowseLocation::Archive(_) => list_archive_media(&path),
+        };
+
+        match result {
+            Ok(entries) => {
+                self.entries = entries;
+                sort_entries(
+                    &mut self.entries,
+                    self.config.sort_key,
+                    self.config.sort_order,
+                );
+                self.apply_filter();
+
+                let count = self.entries.len();
+                self.current_location = Some(loc);
+                self.path_input = path.display().to_string();
+                self.config.last_folder = Some(path.clone());
+                self.config.add_recent(path);
+                self.selected_filtered_pos = if self.filtered_indices.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+                self.in_window_viewer = false;
+                self.status_message = format!("{} 件", count);
+            }
+            Err(message) => {
+                self.status_message = message;
+            }
+        }
+    }
+
+    /// Steps back through the navigation history.
+    pub fn go_back(&mut self) {
+        if let Some(location) = self.back_stack.pop() {
+            if let Some(current) = self.current_location.clone() {
+                self.forward_stack.push(current);
+            }
+            self.navigate_to(location, false);
+        }
+    }
+
+    /// Steps forward through the navigation history.
+    pub fn go_forward(&mut self) {
+        if let Some(location) = self.forward_stack.pop() {
+            if let Some(current) = self.current_location.clone() {
+                self.back_stack.push(current);
+            }
+            self.navigate_to(location, false);
+        }
+    }
+
+    /// Navigates to the parent of the current location, if one exists.
+    pub fn go_up(&mut self) {
+        if let Some(parent) = self
+            .current_location
+            .as_ref()
+            .and_then(|location| location.parent())
+        {
+            self.navigate_to(parent, true);
+        }
+    }
+
+    /// Reloads the current location and drops cached folder-tree data for it.
+    pub fn reload_current_location(&mut self) {
+        let Some(location) = self.current_location.clone() else {
+            self.status_message = "開いている場所がありません".to_string();
+            return;
+        };
+
+        if let BrowseLocation::Folder(path) = &location {
+            self.tree_state.invalidate_dir(path);
+        }
+
+        self.navigate_to(location, false);
+    }
+
+    /// Recomputes [`Self::filtered_indices`] from [`Self::filter_query`].
+    pub fn apply_filter(&mut self) {
+        self.filtered_indices = filter_entries(&self.entries, &self.filter_query);
+
+        if let Some(pos) = self.selected_filtered_pos {
+            if self.filtered_indices.is_empty() {
+                self.selected_filtered_pos = None;
+            } else if pos >= self.filtered_indices.len() {
+                self.selected_filtered_pos = Some(self.filtered_indices.len() - 1);
+            }
+        }
+    }
+
+    /// Entry currently selected in the browser grid.
+    pub fn selected_entry(&self) -> Option<&MediaEntry> {
+        let pos = self.selected_filtered_pos?;
+        self.entry_at(pos)
+    }
+
+    /// Entry at an arbitrary position inside [`Self::filtered_indices`].
+    fn entry_at(&self, pos: usize) -> Option<&MediaEntry> {
+        let index = *self.filtered_indices.get(pos)?;
+        self.entries.get(index)
+    }
+
+    /// Live lookup of the entry displayed by the detached viewer.
+    fn detached_current_entry(&self) -> Option<&MediaEntry> {
+        if let Some(pos) = self.detached_pos {
+            if let Some(entry) = self.entry_at(pos) {
+                return Some(entry);
+            }
+        }
+        self.detached_entry.as_ref()
+    }
+
+    /// Opens the item at `pos` according to its [`MediaKind`].
+    pub fn activate_pos(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            self.status_message = "選択された項目が見つかりませんでした".to_string();
+            return;
+        };
+
+        self.selected_filtered_pos = Some(pos);
+
+        match entry.kind {
+            MediaKind::Image => {
+                self.in_window_viewer = true;
+            }
+            MediaKind::Archive => {
+                let path = entry
+                    .source
+                    .as_file_path()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(entry.source.display_path()));
+                self.navigate_to(BrowseLocation::Archive(path), true);
+            }
+            MediaKind::Video => match entry.source.as_file_path() {
+                Some(path) => match open_with_default_app(path) {
+                    Ok(()) => self.status_message = format!("再生: {}", entry.name),
+                    Err(message) => self.status_message = message,
+                },
+                None => {
+                    self.status_message =
+                        format!("書庫内の動画は直接開けません: {}", entry.name);
+                }
+            },
+        }
+    }
+
+    /// Opens `pos` in the detached viewer window.
+    pub fn open_detached(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+
+        self.selected_filtered_pos = Some(pos);
+        self.detached_entry = Some(entry);
+        self.detached_pos = Some(pos);
+        self.detached_viewer_open = true;
+        self.status_message = "別ウィンドウで開きました".to_string();
+    }
+
+    /// Returns the position of the next/previous [`MediaKind::Image`] relative
+    /// to `from`, skipping non-image entries and wrapping around at the edges.
+    pub fn step_image_pos(&self, from: Option<usize>, delta: isize) -> Option<usize> {
+        if self.filtered_indices.is_empty() {
+            return None;
+        }
+
+        let len = self.filtered_indices.len() as isize;
+        let start = from.unwrap_or(0) as isize;
+
+        for offset in 1..=len {
+            let candidate = (start + delta * offset).rem_euclid(len) as usize;
+            if let Some(entry) = self.entry_at(candidate) {
+                if entry.kind == MediaKind::Image {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn goto_prev_image(&mut self) {
+        if let Some(pos) = self.step_image_pos(self.selected_filtered_pos, -1) {
+            self.selected_filtered_pos = Some(pos);
+        }
+    }
+
+    fn goto_next_image(&mut self) {
+        if let Some(pos) = self.step_image_pos(self.selected_filtered_pos, 1) {
+            self.selected_filtered_pos = Some(pos);
+        }
+    }
+
+    fn detached_goto_prev(&mut self) {
+        if let Some(pos) = self.step_image_pos(self.detached_pos, -1) {
+            self.detached_pos = Some(pos);
+            self.detached_entry = self.entry_at(pos).cloned();
+            self.selected_filtered_pos = Some(pos);
+        }
+    }
+
+    fn detached_goto_next(&mut self) {
+        if let Some(pos) = self.step_image_pos(self.detached_pos, 1) {
+            self.detached_pos = Some(pos);
+            self.detached_entry = self.entry_at(pos).cloned();
+            self.selected_filtered_pos = Some(pos);
+        }
+    }
+
+    fn close_detached_viewer(&mut self) {
+        self.detached_viewer_open = false;
+        self.detached_entry = None;
+        self.detached_pos = None;
+        self.status_message = "別ウィンドウのビューアを閉じました".to_string();
+    }
+
+    fn open_external_at(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        match entry.source.as_file_path() {
+            Some(path) => match open_with_default_app(path) {
+                Ok(()) => self.status_message = format!("外部アプリで開きました: {}", entry.name),
+                Err(message) => self.status_message = message,
+            },
+            None => {
+                self.status_message = format!("書庫内の項目は直接開けません: {}", entry.name);
+            }
+        }
+    }
+
+    fn reveal_at(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        match entry.source.as_file_path() {
+            Some(path) => match reveal_in_explorer(path) {
+                Ok(()) => self.status_message = format!("Explorer で表示: {}", entry.name),
+                Err(message) => self.status_message = message,
+            },
+            None => {
+                self.status_message = format!("書庫内の項目は表示できません: {}", entry.name);
+            }
+        }
+    }
+
+    fn toggle_favorite_path(&mut self, path: PathBuf) {
+        let added = self.config.toggle_favorite(path.clone());
+        self.status_message = if added {
+            format!("お気に入りに追加しました: {}", path.display())
+        } else {
+            format!("お気に入りから外しました: {}", path.display())
+        };
+        let _ = save_config(&self.config);
+    }
+
+    fn capture_window_size(&mut self, ctx: &egui::Context) {
+        let rect = ctx.input(|input| input.screen_rect());
+        if rect.width() > 100.0 && rect.height() > 100.0 {
+            self.config.window_width = rect.width().max(640.0);
+            self.config.window_height = rect.height().max(480.0);
+        }
+    }
+
+    fn handle_hotkeys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        let (alt, left, right, up, down, esc, f5, enter, backspace) = ctx.input(|input| {
+            (
+                input.modifiers.alt,
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::Escape),
+                input.key_pressed(egui::Key::F5),
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Backspace),
+            )
+        });
+
+        if left && alt {
+            self.go_back();
+            return;
+        }
+        if right && alt {
+            self.go_forward();
+            return;
+        }
+        if esc && self.in_window_viewer {
+            self.in_window_viewer = false;
+            return;
+        }
+        if f5 {
+            self.reload_current_location();
+            return;
+        }
+
+        if self.in_window_viewer {
+            if left || up {
+                self.goto_prev_image();
+            }
+            if right || down {
+                self.goto_next_image();
+            }
+            return;
+        }
+
+        if left && !alt {
+            self.move_selection(-1);
+        }
+        if right && !alt {
+            self.move_selection(1);
+        }
+        if up && !alt {
+            self.move_selection(-(self.last_grid_columns.max(1) as isize));
+        }
+        if down && !alt {
+            self.move_selection(self.last_grid_columns.max(1) as isize);
+        }
+        if enter {
+            if let Some(pos) = self.selected_filtered_pos {
+                self.activate_pos(pos);
+            }
+        }
+        if backspace {
+            self.go_up();
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.filtered_indices.is_empty() {
+            self.selected_filtered_pos = None;
+            return;
+        }
+
+        let len = self.filtered_indices.len() as isize;
+        let start = self.selected_filtered_pos.unwrap_or(0) as isize;
+        let next = (start + delta).clamp(0, len - 1) as usize;
+        self.selected_filtered_pos = Some(next);
+    }
+
+    fn handle_toolbar_actions(&mut self, actions: Vec<ToolbarAction>, ctx: &egui::Context) {
+        for action in actions {
+            match action {
+                ToolbarAction::GoBack => self.go_back(),
+                ToolbarAction::GoForward => self.go_forward(),
+                ToolbarAction::GoUp => self.go_up(),
+                ToolbarAction::Refresh => self.reload_current_location(),
+                ToolbarAction::NavigateToPath(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let location = location_for_path(Path::new(trimmed));
+                    self.navigate_to(location, true);
+                }
+                ToolbarAction::ToggleFavorite => {
+                    if let Some(path) =
+                        self.current_location.as_ref().map(|l| l.path().to_path_buf())
+                    {
+                        self.toggle_favorite_path(path);
+                    }
+                }
+                ToolbarAction::SortChanged => {
+                    sort_entries(
+                        &mut self.entries,
+                        self.config.sort_key,
+                        self.config.sort_order,
+                    );
+                    self.apply_filter();
+                }
+                ToolbarAction::FilterChanged => self.apply_filter(),
+                ToolbarAction::ToggleRightPane => {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn handle_folder_tree_actions(
+        &mut self,
+        actions: Vec<FolderTreeAction>,
+        ctx: &egui::Context,
+    ) {
+        for action in actions {
+            match action {
+                FolderTreeAction::Navigate(location) => self.navigate_to(location, true),
+                FolderTreeAction::ToggleFavorite(path) => self.toggle_favorite_path(path),
+                FolderTreeAction::Refresh(path) => {
+                    self.tree_state.invalidate_dir(&path);
+                    self.tree_state.ensure_children(&path);
+                    self.status_message = format!("再読み込みしました: {}", path.display());
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn handle_grid_actions(&mut self, actions: Vec<GridAction>, ctx: &egui::Context) {
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                GridAction::Select(pos) => {
+                    if pos < self.filtered_indices.len() {
+                        self.selected_filtered_pos = Some(pos);
+                    }
+                }
+                GridAction::Activate(pos) => self.activate_pos(pos),
+                GridAction::OpenDetached(pos) => self.open_detached(pos),
+                GridAction::RevealInExplorer(pos) => self.reveal_at(pos),
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_preview_actions(&mut self, actions: Vec<PreviewAction>, ctx: &egui::Context) {
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                PreviewAction::OpenInWindow => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.activate_pos(pos);
+                    }
+                }
+                PreviewAction::OpenDetached => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_detached(pos);
+                    }
+                }
+                PreviewAction::OpenExternal => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_external_at(pos);
+                    }
+                }
+                PreviewAction::RevealInExplorer => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.reveal_at(pos);
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn render_ui(&mut self, ctx: &egui::Context) {
+        self.render_toolbar_panel(ctx);
+        self.render_status_panel(ctx);
+
+        if self.in_window_viewer {
+            self.render_viewer_central_panel(ctx);
+        } else {
+            self.render_browser_panels(ctx);
+        }
+
+        if self.detached_viewer_open {
+            self.render_detached_viewer(ctx);
+        }
+    }
+
+    fn render_toolbar_panel(&mut self, ctx: &egui::Context) {
+        let (can_back, can_forward, can_up, is_favorite) = self.toolbar_flags();
+
+        egui::TopBottomPanel::top("toolbar_panel").show(ctx, |ui| {
+            let actions = render_toolbar(
+                ui,
+                &mut self.path_input,
+                can_back,
+                can_forward,
+                can_up,
+                is_favorite,
+                &mut self.config.sort_key,
+                &mut self.config.sort_order,
+                &mut self.filter_query,
+                &mut self.config.thumb_size,
+                &mut self.config.show_right_pane,
+            );
+            self.handle_toolbar_actions(actions, ctx);
+        });
+    }
+
+    fn toolbar_flags(&self) -> (bool, bool, bool, bool) {
+        let can_back = !self.back_stack.is_empty();
+        let can_forward = !self.forward_stack.is_empty();
+        let can_up = self
+            .current_location
+            .as_ref()
+            .and_then(|location| location.parent())
+            .is_some();
+        let is_favorite = self
+            .current_location
+            .as_ref()
+            .map(|location| self.config.is_favorite(location.path()))
+            .unwrap_or(false);
+
+        (can_back, can_forward, can_up, is_favorite)
+    }
+
+    fn render_status_panel(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_panel").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} 件", self.entries.len()));
+                ui.separator();
+                ui.label(format!("表示 {} 件", self.filtered_indices.len()));
+                ui.separator();
+
+                match self.selected_entry() {
+                    Some(entry) => {
+                        ui.label(format!(
+                            "選択: {} ({})",
+                            entry.name,
+                            format_file_size(entry.size)
+                        ));
+                    }
+                    None => {
+                        ui.label("選択なし");
+                    }
+                }
+
+                ui.separator();
+                ui.label(&self.status_message);
+            });
+        });
+    }
+
+    fn render_viewer_central_panel(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_gray(20))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                let selected_pos = self.selected_filtered_pos.unwrap_or(0);
+                let total = self.filtered_indices.len();
+
+                ui.horizontal(|ui| {
+                    if ui.button("← 一覧へ戻る (Esc)").clicked() {
+                        self.in_window_viewer = false;
+                    }
+
+                    ui.separator();
+
+                    let title = self
+                        .selected_entry()
+                        .map(|entry| entry.name.clone())
+                        .unwrap_or_else(|| "(なし)".to_string());
+                    let display_idx = if total == 0 { 0 } else { selected_pos + 1 };
+                    ui.label(format!("{}  ({}/{})", title, display_idx, total));
+
+                    ui.separator();
+
+                    if ui.button("◀ 前へ").clicked() {
+                        self.goto_prev_image();
+                    }
+                    if ui.button("次へ ▶").clicked() {
+                        self.goto_next_image();
+                    }
+
+                    ui.separator();
+
+                    if ui.button("別ウィンドウで開く").clicked() {
+                        self.open_detached(selected_pos);
+                        self.in_window_viewer = false;
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                render_viewer_canvas(ui, self.selected_entry());
+            });
+    }
+
+    fn render_browser_panels(&mut self, ctx: &egui::Context) {
+        let tree_resp = egui::SidePanel::left("left_tree_panel")
+            .default_width(self.config.left_pane_width)
+            .resizable(true)
+            .width_range(160.0..=450.0)
+            .show(ctx, |ui| {
+                let actions = render_folder_tree(
+                    ui,
+                    &mut self.tree_state,
+                    &self.config,
+                    self.current_location.as_ref(),
+                );
+                self.handle_folder_tree_actions(actions, ctx);
+            });
+        self.config.left_pane_width = tree_resp.response.rect.width().clamp(160.0, 450.0);
+
+        if self.config.show_right_pane {
+            let preview_resp = egui::SidePanel::right("right_preview_panel")
+                .default_width(self.config.right_pane_width)
+                .resizable(true)
+                .width_range(200.0..=550.0)
+                .show(ctx, |ui| {
+                    let actions = render_preview_pane(ui, self.selected_entry());
+                    self.handle_preview_actions(actions, ctx);
+                });
+            self.config.right_pane_width = preview_resp.response.rect.width().clamp(200.0, 550.0);
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.last_grid_columns = calc_columns(
+                ui.available_width() - 12.0,
+                self.config.thumb_size,
+                GRID_SPACING,
+            );
+
+            let actions = render_thumb_grid(
+                ui,
+                &self.entries,
+                &self.filtered_indices,
+                self.selected_filtered_pos,
+                self.config.thumb_size,
+            );
+            self.handle_grid_actions(actions, ctx);
+        });
+    }
+
+    fn render_detached_viewer(&mut self, ctx: &egui::Context) {
+        let viewport_id = egui::ViewportId::from_hash_of("vixmodoki_detached_viewer");
+        let title = self
+            .detached_current_entry()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| "ビューア".to_string());
+
+        ctx.show_viewport_immediate(
+            viewport_id,
+            egui::ViewportBuilder::default()
+                .with_title(format!("ViXmodoki – {}", title))
+                .with_inner_size([1000.0, 750.0]),
+            |ctx, _class| {
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    self.close_detached_viewer();
+                    return;
+                }
+
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_gray(20))
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let entry_label = self
+                                .detached_current_entry()
+                                .map(|entry| entry.name.clone())
+                                .unwrap_or_else(|| "(なし)".to_string());
+                            ui.label(entry_label);
+
+                            ui.separator();
+
+                            if ui.button("◀ 前へ").clicked() {
+                                self.detached_goto_prev();
+                            }
+                            if ui.button("次へ ▶").clicked() {
+                                self.detached_goto_next();
+                            }
+
+                            ui.separator();
+
+                            if ui.button("閉じる").clicked() {
+                                self.close_detached_viewer();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        render_viewer_canvas(ui, self.detached_current_entry());
+                    });
+            },
+        );
+    }
+}
+
+impl eframe::App for ViXApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.capture_window_size(ctx);
+        self.handle_hotkeys(ctx);
+        self.render_ui(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = save_config(&self.config);
+    }
+}
+
+fn render_viewer_canvas(ui: &mut egui::Ui, entry: Option<&MediaEntry>) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.35).max(16.0));
+        if let Some(entry) = entry {
+            ui.colored_label(
+                egui::Color32::LIGHT_BLUE,
+                format!(
+                    "{} · {}",
+                    kind_badge(entry.kind),
+                    format_file_size(entry.size)
+                ),
+            );
+            ui.add_space(8.0);
+            ui.heading(&entry.name);
+            ui.add_space(8.0);
+            ui.colored_label(
+                egui::Color32::GRAY,
+                "高精細デコード表示は Phase 3 で実装予定",
+            );
+        } else {
+            ui.colored_label(egui::Color32::GRAY, "表示する項目がありません");
+        }
+    });
+}
+
+fn kind_badge(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "IMG",
+        MediaKind::Video => "VIDEO",
+        MediaKind::Archive => "ZIP",
+    }
+}
