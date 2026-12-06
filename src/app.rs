@@ -12,11 +12,10 @@ use crate::fs_win::{
 use crate::model::{
     filter_entries, format_file_size, sort_entries, BrowseLocation, MediaEntry, MediaKind,
 };
-use crate::ui::folder_tree::{
-    location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState,
-};
+use crate::thumb_manager::ThumbManager;
+use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
-use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
+use crate::ui::thumb_grid::{calc_columns, fit_rect, render_thumb_grid, GridAction};
 use crate::ui::toolbar::{render_toolbar, ToolbarAction};
 
 /// Gap between neighbouring cards used when computing the grid layout.
@@ -56,11 +55,13 @@ pub struct ViXApp {
     pub detached_pos: Option<usize>,
     /// Number of whole grid columns used by the last render pass.
     pub last_grid_columns: usize,
+    /// Asynchronous thumbnail pipeline & cache manager.
+    pub thumb_manager: ThumbManager,
 }
 
 impl ViXApp {
     /// Builds a fresh application instance from `config`.
-    pub fn new(config: AppConfig) -> Self {
+    pub fn new(config: AppConfig, ctx: egui::Context) -> Self {
         let tree_state = FolderTreeState::new(get_logical_drives());
 
         let initial_location = config
@@ -92,6 +93,7 @@ impl ViXApp {
             detached_entry: None,
             detached_pos: None,
             last_grid_columns: 1,
+            thumb_manager: ThumbManager::new(ctx),
         };
 
         if let Some(location) = initial_location {
@@ -118,6 +120,7 @@ impl ViXApp {
 
         match result {
             Ok(entries) => {
+                self.thumb_manager.on_location_changed();
                 self.entries = entries;
                 sort_entries(
                     &mut self.entries,
@@ -186,6 +189,7 @@ impl ViXApp {
         if let BrowseLocation::Folder(path) = &location {
             self.tree_state.invalidate_dir(path);
         }
+        self.thumb_manager.on_location_changed();
 
         self.navigate_to(location, false);
     }
@@ -640,6 +644,23 @@ impl ViXApp {
 
                 ui.separator();
                 ui.label(&self.status_message);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("キャッシュ削除")
+                        .on_hover_text("メモリ・ディスク上のサムネイルキャッシュを削除します")
+                        .clicked()
+                    {
+                        self.thumb_manager.clear_all_cache();
+                        self.status_message = "サムネイルキャッシュを削除しました".to_string();
+                    }
+                    ui.label(format!("キャッシュ: {}", self.thumb_manager.disk_cache_count()));
+                    let pending = self.thumb_manager.pending_count();
+                    if pending > 0 {
+                        ui.separator();
+                        ui.label(format!("サムネイル読込中 ({})", pending));
+                    }
+                });
             });
         });
     }
@@ -688,7 +709,12 @@ impl ViXApp {
 
                 ui.add_space(6.0);
                 ui.separator();
-                render_viewer_canvas(ui, self.selected_entry());
+                let entry_copy = self.selected_entry().cloned();
+                let tex_info = entry_copy
+                    .as_ref()
+                    .and_then(|e| self.thumb_manager.get_ready_texture(&e.source))
+                    .map(|t| (t.id(), t.size_vec2()));
+                render_viewer_canvas(ui, entry_copy.as_ref(), tex_info);
             });
     }
 
@@ -709,12 +735,18 @@ impl ViXApp {
         self.config.left_pane_width = tree_resp.response.rect.width().clamp(160.0, 450.0);
 
         if self.config.show_right_pane {
+            let selected_entry = self.selected_entry().cloned();
             let preview_resp = egui::SidePanel::right("right_preview_panel")
                 .default_width(self.config.right_pane_width)
                 .resizable(true)
                 .width_range(200.0..=550.0)
                 .show(ctx, |ui| {
-                    let actions = render_preview_pane(ui, self.selected_entry());
+                    let actions = {
+                        let preview_tex = selected_entry
+                            .as_ref()
+                            .and_then(|e| self.thumb_manager.get_ready_texture(&e.source));
+                        render_preview_pane(ui, selected_entry.as_ref(), preview_tex)
+                    };
                     self.handle_preview_actions(actions, ctx);
                 });
             self.config.right_pane_width = preview_resp.response.rect.width().clamp(200.0, 550.0);
@@ -733,6 +765,7 @@ impl ViXApp {
                 &self.filtered_indices,
                 self.selected_filtered_pos,
                 self.config.thumb_size,
+                &mut self.thumb_manager,
             );
             self.handle_grid_actions(actions, ctx);
         });
@@ -788,7 +821,12 @@ impl ViXApp {
 
                         ui.add_space(6.0);
                         ui.separator();
-                        render_viewer_canvas(ui, self.detached_current_entry());
+                        let entry_copy = self.detached_current_entry().cloned();
+                        let tex_info = entry_copy
+                            .as_ref()
+                            .and_then(|e| self.thumb_manager.get_ready_texture(&e.source))
+                            .map(|t| (t.id(), t.size_vec2()));
+                        render_viewer_canvas(ui, entry_copy.as_ref(), tex_info);
                     });
             },
         );
@@ -797,6 +835,7 @@ impl ViXApp {
 
 impl eframe::App for ViXApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.thumb_manager.poll_results(ctx);
         self.capture_window_size(ctx);
         self.handle_hotkeys(ctx);
         self.render_ui(ctx);
@@ -807,7 +846,23 @@ impl eframe::App for ViXApp {
     }
 }
 
-fn render_viewer_canvas(ui: &mut egui::Ui, entry: Option<&MediaEntry>) {
+fn render_viewer_canvas(
+    ui: &mut egui::Ui,
+    entry: Option<&MediaEntry>,
+    tex_info: Option<(egui::TextureId, egui::Vec2)>,
+) {
+    if let Some((tex_id, tex_size)) = tex_info {
+        let available = ui.available_rect_before_wrap().shrink(12.0);
+        let draw_rect = fit_rect(available, tex_size);
+        ui.painter().image(
+            tex_id,
+            draw_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        return;
+    }
+
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.35).max(16.0));
         if let Some(entry) = entry {

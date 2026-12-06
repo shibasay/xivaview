@@ -1,6 +1,7 @@
 //! Virtualized thumbnail grid for `ViXmodoki`.
 
 use crate::model::{format_file_size, MediaEntry, MediaKind};
+use crate::thumb_manager::{ThumbManager, ThumbStatus};
 
 /// Accent colour used to highlight the selected card.
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 120, 212);
@@ -8,8 +9,8 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 120, 212);
 const CARD_BORDER: egui::Color32 = egui::Color32::from_gray(64);
 /// Card background colour.
 const CARD_FILL: egui::Color32 = egui::Color32::from_gray(44);
-/// Placeholder thumbnail area colour.
-const THUMB_FILL: egui::Color32 = egui::Color32::from_gray(34);
+/// Thumbnail container background colour.
+const THUMB_FILL: egui::Color32 = egui::Color32::from_gray(30);
 /// Muted label colour.
 const MUTED_TEXT: egui::Color32 = egui::Color32::GRAY;
 /// Gap between neighbouring cards.
@@ -39,6 +40,16 @@ pub fn calc_columns(available_width: f32, thumb_size: f32, spacing: f32) -> usiz
         .max(1.0) as usize
 }
 
+/// Computes an aspect-ratio-fitted [`egui::Rect`] centered inside `bounds`.
+pub fn fit_rect(bounds: egui::Rect, tex_size: egui::Vec2) -> egui::Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / tex_size.x).min(bounds.height() / tex_size.y);
+    let size = tex_size * scale;
+    egui::Rect::from_center_size(bounds.center(), size)
+}
+
 /// Renders the virtualized thumbnail grid and returns every action triggered by
 /// the user.
 pub fn render_thumb_grid(
@@ -47,6 +58,7 @@ pub fn render_thumb_grid(
     filtered_indices: &[usize],
     selected_filtered_pos: Option<usize>,
     thumb_size: f32,
+    thumb_manager: &mut ThumbManager,
 ) -> Vec<GridAction> {
     let mut actions: Vec<GridAction> = Vec::new();
 
@@ -61,9 +73,15 @@ pub fn render_thumb_grid(
     let num_rows = filtered_indices.len().div_ceil(columns);
     let row_height = thumb_size + 32.0;
 
+    let mut overscan_row_to_prefetch: Option<usize> = None;
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, row_height, num_rows, |ui, row_range| {
+            if row_range.end < num_rows {
+                overscan_row_to_prefetch = Some(row_range.end);
+            }
+
             for row in row_range {
                 ui.horizontal(|ui| {
                     ui.add_space(GRID_PADDING);
@@ -84,6 +102,7 @@ pub fn render_thumb_grid(
                             filtered_pos,
                             thumb_size,
                             selected_filtered_pos,
+                            thumb_manager,
                         );
 
                         ui.add_space(SPACING);
@@ -91,6 +110,18 @@ pub fn render_thumb_grid(
                 });
             }
         });
+
+    if let Some(next_row) = overscan_row_to_prefetch {
+        for col in 0..columns {
+            let filtered_pos = next_row.saturating_mul(columns) + col;
+            let Some(&entry_index) = filtered_indices.get(filtered_pos) else {
+                break;
+            };
+            if let Some(entry) = entries.get(entry_index) {
+                thumb_manager.prefetch_entry(entry);
+            }
+        }
+    }
 
     actions
 }
@@ -102,60 +133,108 @@ fn render_card(
     filtered_pos: usize,
     thumb_size: f32,
     selected_filtered_pos: Option<usize>,
+    thumb_manager: &mut ThumbManager,
 ) {
     let card_size = egui::vec2(thumb_size, thumb_size + 24.0);
     let response = ui.allocate_response(card_size, egui::Sense::click());
     let rect = response.rect;
-    let painter = ui.painter();
 
     let is_selected = selected_filtered_pos == Some(filtered_pos);
     let border_color = if is_selected { ACCENT } else { CARD_BORDER };
     let border_width = if is_selected { 2.0 } else { 1.0 };
-
-    painter.rect_filled(rect, egui::CornerRadius::same(6), CARD_FILL);
 
     let thumb_height = (thumb_size * 0.78).clamp(40.0, thumb_size.max(40.0));
     let thumb_rect = egui::Rect::from_min_max(
         rect.min + egui::vec2(4.0, 4.0),
         egui::pos2(rect.max.x - 4.0, rect.min.y + thumb_height),
     );
-    painter.rect_filled(thumb_rect, egui::CornerRadius::same(4), THUMB_FILL);
 
-    let badge = kind_badge(entry.kind);
-    let ext = if entry.extension.is_empty() {
-        badge.to_string()
-    } else {
-        format!("{} · .{}", badge, entry.extension)
+    // Draw background & thumbnail container before mutably borrowing thumb_manager.
+    {
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(6), CARD_FILL);
+        painter.rect_filled(thumb_rect, egui::CornerRadius::same(4), THUMB_FILL);
+    }
+
+    let mut is_loading = false;
+    let tex_info = match thumb_manager.request_or_get(entry) {
+        ThumbStatus::Ready(tex) => Some((tex.id(), tex.size_vec2())),
+        ThumbStatus::Loading => {
+            is_loading = true;
+            None
+        }
+        ThumbStatus::Failed => None,
     };
-    painter.text(
-        thumb_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        ext,
-        egui::FontId::proportional(13.0),
-        MUTED_TEXT,
-    );
 
-    let max_chars = ((thumb_size / 8.0).floor() as usize).max(10);
-    let filename = truncate_with_ellipsis(&entry.name, max_chars);
-    let label_pos = egui::pos2(rect.center().x, rect.max.y - 12.0);
-    painter.text(
-        label_pos,
-        egui::Align2::CENTER_CENTER,
-        filename,
-        egui::FontId::proportional(12.0),
-        if is_selected {
-            egui::Color32::WHITE
+    {
+        let painter = ui.painter();
+        if let Some((tex_id, tex_size)) = tex_info {
+            let image_rect = fit_rect(thumb_rect.shrink(2.0), tex_size);
+            painter.image(
+                tex_id,
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+
+            if entry.kind == MediaKind::Video {
+                draw_video_pill(painter, thumb_rect);
+            }
         } else {
-            egui::Color32::LIGHT_GRAY
-        },
-    );
+            let placeholder_text = if entry.kind == MediaKind::Archive {
+                if entry.extension.is_empty() {
+                    "ZIP".to_string()
+                } else {
+                    entry.extension.to_ascii_uppercase()
+                }
+            } else if is_loading {
+                "...".to_string()
+            } else {
+                let badge = kind_badge(entry.kind);
+                if entry.extension.is_empty() {
+                    badge.to_string()
+                } else {
+                    format!("{} · .{}", badge, entry.extension)
+                }
+            };
 
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(6),
-        egui::Stroke::new(border_width, border_color),
-        egui::StrokeKind::Inside,
-    );
+            let badge_color = if entry.kind == MediaKind::Archive {
+                egui::Color32::from_rgb(235, 190, 90)
+            } else {
+                MUTED_TEXT
+            };
+
+            painter.text(
+                thumb_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                placeholder_text,
+                egui::FontId::proportional(13.0),
+                badge_color,
+            );
+        }
+
+        let max_chars = ((thumb_size / 8.0).floor() as usize).max(10);
+        let filename = truncate_with_ellipsis(&entry.name, max_chars);
+        let label_pos = egui::pos2(rect.center().x, rect.max.y - 12.0);
+        painter.text(
+            label_pos,
+            egui::Align2::CENTER_CENTER,
+            filename,
+            egui::FontId::proportional(12.0),
+            if is_selected {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::LIGHT_GRAY
+            },
+        );
+
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(border_width, border_color),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let tooltip = format!("{} ({})", entry.name, format_file_size(entry.size));
     let response = response.on_hover_text(tooltip);
@@ -181,6 +260,29 @@ fn render_card(
             ui.close_menu();
         }
     });
+}
+
+fn draw_video_pill(painter: &egui::Painter, thumb_rect: egui::Rect) {
+    let pill_size = egui::vec2(46.0, 18.0);
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            thumb_rect.max.x - pill_size.x - 4.0,
+            thumb_rect.max.y - pill_size.y - 4.0,
+        ),
+        pill_size,
+    );
+    painter.rect_filled(
+        pill_rect,
+        egui::CornerRadius::same(4),
+        egui::Color32::from_rgba_unmultiplied(15, 15, 15, 210),
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "VIDEO",
+        egui::FontId::proportional(10.0),
+        egui::Color32::WHITE,
+    );
 }
 
 fn kind_badge(kind: MediaKind) -> &'static str {

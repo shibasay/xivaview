@@ -3,10 +3,14 @@
 mod app;
 mod archive;
 mod config;
+mod decoder;
 mod fonts;
 mod fs_win;
 mod model;
+mod thumb_cache;
+mod thumb_manager;
 mod ui;
+mod win_shell;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -27,7 +31,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             fonts::configure_japanese_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(app::ViXApp::new(cfg)))
+            Ok(Box::new(app::ViXApp::new(cfg, cc.egui_ctx.clone())))
         }),
     )
 }

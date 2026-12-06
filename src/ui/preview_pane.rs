@@ -1,15 +1,16 @@
 //! Right-hand preview and metadata pane for `ViXmodoki`.
 
 use crate::model::{format_file_size, MediaEntry, MediaKind};
+use crate::ui::thumb_grid::fit_rect;
 
 /// Muted label colour.
 const MUTED_TEXT: egui::Color32 = egui::Color32::GRAY;
-/// Placeholder card colour.
-const CARD_FILL: egui::Color32 = egui::Color32::from_gray(38);
+/// Preview card fill colour.
+const CARD_FILL: egui::Color32 = egui::Color32::from_gray(30);
 /// Card border colour.
 const CARD_BORDER: egui::Color32 = egui::Color32::from_gray(64);
-/// Height reserved for the preview placeholder.
-const PREVIEW_CARD_HEIGHT: f32 = 200.0;
+/// Height reserved for the preview area.
+const PREVIEW_CARD_HEIGHT: f32 = 240.0;
 
 /// Actions produced by the preview pane.
 #[derive(Debug, Clone)]
@@ -26,7 +27,11 @@ pub enum PreviewAction {
 
 /// Renders the preview pane for `entry` and returns every action triggered by
 /// the user.
-pub fn render_preview_pane(ui: &mut egui::Ui, entry: Option<&MediaEntry>) -> Vec<PreviewAction> {
+pub fn render_preview_pane(
+    ui: &mut egui::Ui,
+    entry: Option<&MediaEntry>,
+    preview_texture: Option<&egui::TextureHandle>,
+) -> Vec<PreviewAction> {
     let mut actions: Vec<PreviewAction> = Vec::new();
 
     let Some(entry) = entry else {
@@ -36,7 +41,7 @@ pub fn render_preview_pane(ui: &mut egui::Ui, entry: Option<&MediaEntry>) -> Vec
         return actions;
     };
 
-    render_preview_card(ui, entry);
+    render_preview_card(ui, entry, preview_texture);
     ui.add_space(6.0);
     render_action_buttons(ui, entry, &mut actions);
 
@@ -52,38 +57,46 @@ pub fn render_preview_pane(ui: &mut egui::Ui, entry: Option<&MediaEntry>) -> Vec
     actions
 }
 
-fn render_preview_card(ui: &mut egui::Ui, entry: &MediaEntry) {
+fn render_preview_card(
+    ui: &mut egui::Ui,
+    entry: &MediaEntry,
+    preview_texture: Option<&egui::TextureHandle>,
+) {
     let desired = egui::vec2(ui.available_width(), PREVIEW_CARD_HEIGHT);
-    ui.allocate_ui_with_layout(desired, egui::Layout::top_down(egui::Align::Min), |ui| {
-        let rect = ui.max_rect();
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), CARD_FILL);
-        ui.painter().rect_stroke(
-            rect,
-            egui::CornerRadius::same(6),
-            egui::Stroke::new(1.0, CARD_BORDER),
-            egui::StrokeKind::Inside,
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, egui::CornerRadius::same(6), CARD_FILL);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(6),
+        egui::Stroke::new(1.0, CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(tex) = preview_texture {
+        let image_rect = fit_rect(rect.shrink(6.0), tex.size_vec2());
+        painter.image(
+            tex.id(),
+            image_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
         );
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.colored_label(
-                egui::Color32::LIGHT_BLUE,
-                egui::RichText::new(kind_badge(entry.kind)).strong(),
-            );
-            ui.separator();
-            ui.add(egui::Label::new(&entry.name).wrap());
-        });
-
-        ui.add_space(16.0);
-        ui.centered_and_justified(|ui| {
-            ui.colored_label(
-                MUTED_TEXT,
-                "サムネイル・高精細デコードは Phase 2/3 で統合",
-            );
-        });
-    });
+    } else {
+        let label = match entry.kind {
+            MediaKind::Archive => format!("[{}] {}", kind_badge(entry.kind), entry.name),
+            MediaKind::Image | MediaKind::Video => {
+                format!("[{}]\nサムネイル準備中...", kind_badge(entry.kind))
+            }
+        };
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            MUTED_TEXT,
+        );
+    }
 }
 
 fn render_action_buttons(
