@@ -21,6 +21,7 @@ pub struct SettingsDraft {
     pub thumb_size: f32,
     pub show_file_list_pane: bool,
     pub show_right_pane: bool,
+    pub viewer_in_thumb_pane_only: bool,
     pub sort_key: SortKey,
     pub sort_order: SortOrder,
 }
@@ -34,6 +35,7 @@ impl SettingsDraft {
             thumb_size: config.thumb_size.clamp(80.0, 280.0),
             show_file_list_pane: config.show_file_list_pane,
             show_right_pane: config.show_right_pane,
+            viewer_in_thumb_pane_only: config.viewer_in_thumb_pane_only,
             sort_key: config.sort_key,
             sort_order: config.sort_order,
         }
@@ -270,6 +272,17 @@ pub fn render_settings_dialog(
                         });
                         ui.checkbox(&mut draft.show_file_list_pane, "ファイルリストペインを表示");
                         ui.checkbox(&mut draft.show_right_pane, "詳細パネル（右ペイン）を表示");
+                        ui.checkbox(
+                            &mut draft.viewer_in_thumb_pane_only,
+                            "拡大表示をサムネイルペイン内のみで行う（他ペインを残す）",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "OFF にすると拡大表示時に左右ペインを隠して全体表示します（F11 全画面時は常に全体表示）",
+                            )
+                            .small()
+                            .color(Color32::GRAY),
+                        );
                         ui.horizontal(|ui| {
                             ui.label("並び順:");
                             egui::ComboBox::from_id_salt("settings_sort_key")
@@ -390,6 +403,7 @@ mod tests {
         cfg.thumb_size = 200.0;
         cfg.show_file_list_pane = false;
         cfg.show_right_pane = false;
+        cfg.viewer_in_thumb_pane_only = false;
         cfg.sort_key = SortKey::Modified;
         cfg.sort_order = SortOrder::Desc;
 
@@ -405,6 +419,7 @@ mod tests {
         assert_eq!(draft.thumb_size, 200.0);
         assert!(!draft.show_file_list_pane);
         assert!(!draft.show_right_pane);
+        assert!(!draft.viewer_in_thumb_pane_only);
         assert_eq!(draft.sort_key, SortKey::Modified);
         assert_eq!(draft.sort_order, SortOrder::Desc);
 

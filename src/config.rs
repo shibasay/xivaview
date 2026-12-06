@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub recent_folders_limit: usize,
     /// Pre-configured destination folder for the `Insert` quick-copy key.
     pub quick_copy_dir: Option<PathBuf>,
+    /// When `true`, entering the in-window viewer replaces only the central
+    /// thumbnail pane, keeping the side panels visible (except in F11 fullscreen).
+    pub viewer_in_thumb_pane_only: bool,
 }
 
 impl Default for AppConfig {
@@ -73,6 +76,7 @@ impl Default for AppConfig {
             recent_folders: Vec::new(),
             recent_folders_limit: DEFAULT_RECENT_FOLDERS_LIMIT,
             quick_copy_dir: None,
+            viewer_in_thumb_pane_only: true,
         }
     }
 }
@@ -205,6 +209,7 @@ mod tests {
             recent_folders: vec![PathBuf::from("C:\\Pictures")],
             recent_folders_limit: 15,
             quick_copy_dir: Some(PathBuf::from("D:\\Selected")),
+            viewer_in_thumb_pane_only: false,
         };
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
@@ -225,6 +230,14 @@ mod tests {
         assert_eq!(parsed.recent_folders, cfg.recent_folders);
         assert_eq!(parsed.recent_folders_limit, cfg.recent_folders_limit);
         assert_eq!(parsed.quick_copy_dir, cfg.quick_copy_dir);
+        assert_eq!(
+            parsed.viewer_in_thumb_pane_only,
+            cfg.viewer_in_thumb_pane_only
+        );
+
+        // Missing key in TOML falls back to default (`true`).
+        let legacy: AppConfig = toml::from_str("thumb_size = 180.0\n").expect("legacy parse");
+        assert!(legacy.viewer_in_thumb_pane_only);
     }
 
     #[test]

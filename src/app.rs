@@ -41,6 +41,17 @@ use crate::ui::viewer::{
 /// Gap between neighbouring cards used when computing the grid layout.
 const GRID_SPACING: f32 = 8.0;
 
+/// Computes `(hide_browser_chrome, hide_side_panels)` for the main window.
+fn compute_viewer_panel_visibility(
+    in_window_viewer: bool,
+    is_fullscreen: bool,
+    viewer_in_thumb_pane_only: bool,
+) -> (bool, bool) {
+    let hide_browser_chrome = in_window_viewer && is_fullscreen;
+    let hide_side_panels = in_window_viewer && (is_fullscreen || !viewer_in_thumb_pane_only);
+    (hide_browser_chrome, hide_side_panels)
+}
+
 /// Holds all state and wires together the UI modules.
 pub struct XiVaViewApp {
     /// Persisted user settings.
@@ -736,12 +747,14 @@ impl XiVaViewApp {
     fn goto_prev_image(&mut self) {
         if let Some(pos) = self.step_image_pos(self.selected_filtered_pos, -1) {
             self.selected_filtered_pos = Some(pos);
+            self.pending_scroll_to_selection = true;
         }
     }
 
     fn goto_next_image(&mut self) {
         if let Some(pos) = self.step_image_pos(self.selected_filtered_pos, 1) {
             self.selected_filtered_pos = Some(pos);
+            self.pending_scroll_to_selection = true;
         }
     }
 
@@ -1108,6 +1121,7 @@ impl XiVaViewApp {
                 self.config.thumb_size = draft.thumb_size.clamp(80.0, 280.0);
                 self.config.show_file_list_pane = draft.show_file_list_pane;
                 self.config.show_right_pane = draft.show_right_pane;
+                self.config.viewer_in_thumb_pane_only = draft.viewer_in_thumb_pane_only;
                 self.config.sort_key = draft.sort_key;
                 self.config.sort_order = draft.sort_order;
                 if sort_changed {
@@ -1306,18 +1320,27 @@ impl XiVaViewApp {
             }
         }
 
-        let hide_browser_chrome =
-            self.in_window_viewer && self.main_viewer_state.is_fullscreen;
+        let (hide_browser_chrome, hide_side_panels) = compute_viewer_panel_visibility(
+            self.in_window_viewer,
+            self.main_viewer_state.is_fullscreen,
+            self.config.viewer_in_thumb_pane_only,
+        );
+        let scroll_to_selection = self.pending_scroll_to_selection;
+        self.pending_scroll_to_selection = false;
 
         if !hide_browser_chrome {
             self.render_toolbar_panel(ctx);
             self.render_status_panel(ctx);
         }
 
+        if !hide_side_panels {
+            self.render_side_panels(ctx, scroll_to_selection);
+        }
+
         if self.in_window_viewer {
             self.render_viewer_central_panel(ctx);
         } else {
-            self.render_browser_panels(ctx);
+            self.render_thumb_grid_central_panel(ctx, scroll_to_selection);
         }
 
         if self.detached_viewer_open {
@@ -1541,10 +1564,7 @@ impl XiVaViewApp {
             });
     }
 
-    fn render_browser_panels(&mut self, ctx: &egui::Context) {
-        let scroll_to_selection = self.pending_scroll_to_selection;
-        self.pending_scroll_to_selection = false;
-
+    fn render_side_panels(&mut self, ctx: &egui::Context, scroll_to_selection: bool) {
         let tree_resp = egui::SidePanel::left("left_tree_panel")
             .default_width(self.config.left_pane_width)
             .resizable(true)
@@ -1627,7 +1647,13 @@ impl XiVaViewApp {
                 });
             self.config.right_pane_width = preview_resp.response.rect.width().clamp(200.0, 550.0);
         }
+    }
 
+    fn render_thumb_grid_central_panel(
+        &mut self,
+        ctx: &egui::Context,
+        scroll_to_selection: bool,
+    ) {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.last_grid_columns = calc_columns(
                 ui.available_width() - 12.0,
@@ -1762,5 +1788,45 @@ impl eframe::App for XiVaViewApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = save_config(&self.config);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_viewer_panel_visibility;
+
+    #[test]
+    fn panel_visibility_respects_viewer_mode_setting_and_fullscreen() {
+        // Browser mode: toolbar/status and side panels are always visible.
+        assert_eq!(
+            compute_viewer_panel_visibility(false, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            compute_viewer_panel_visibility(false, false, false),
+            (false, false)
+        );
+
+        // In-window viewer with thumb-pane-only enabled (default): keep chrome & side panels.
+        assert_eq!(
+            compute_viewer_panel_visibility(true, false, true),
+            (false, false)
+        );
+
+        // In-window viewer with thumb-pane-only disabled: keep chrome, hide side panels.
+        assert_eq!(
+            compute_viewer_panel_visibility(true, false, false),
+            (false, true)
+        );
+
+        // F11 fullscreen: always hide both chrome and side panels regardless of setting.
+        assert_eq!(
+            compute_viewer_panel_visibility(true, true, true),
+            (true, true)
+        );
+        assert_eq!(
+            compute_viewer_panel_visibility(true, true, false),
+            (true, true)
+        );
     }
 }
