@@ -63,10 +63,34 @@ impl BrowseLocation {
     /// The parent folder of this location, if it has one.
     pub fn parent(&self) -> Option<BrowseLocation> {
         match self {
-            BrowseLocation::Folder(p) | BrowseLocation::Archive(p) => {
-                p.parent().map(|parent| BrowseLocation::Folder(parent.to_path_buf()))
-            }
+            BrowseLocation::Folder(p) | BrowseLocation::Archive(p) => p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| BrowseLocation::Folder(parent.to_path_buf())),
         }
+    }
+}
+
+/// Normalizes a Windows path by stripping redundant trailing separators on
+/// non-root directories while preserving drive roots such as `C:\`.
+pub fn normalize_windows_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.len() <= 3 {
+        // e.g. "C:" -> "C:\\" or already "C:\\"
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            return PathBuf::from(format!("{}\\", trimmed));
+        }
+        return PathBuf::from(trimmed);
+    }
+
+    let stripped = trimmed.trim_end_matches(['\\', '/']);
+    if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+        PathBuf::from(format!("{}\\", stripped))
+    } else if stripped.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(stripped)
     }
 }
 

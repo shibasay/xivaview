@@ -6,11 +6,11 @@
 //! explicitly invalidated.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::AppConfig;
 use crate::fs_win::{get_logical_drives, list_tree_children, DriveInfo, TreeEntry};
-use crate::model::BrowseLocation;
+use crate::model::{normalize_windows_path, BrowseLocation};
 
 /// Horizontal indentation added per nesting level.
 const INDENT_STEP: f32 = 14.0;
@@ -44,6 +44,8 @@ pub struct FolderTreeState {
     pub expanded: HashSet<PathBuf>,
     /// Per-directory load failures, keyed by directory path.
     pub errors: HashMap<PathBuf, String>,
+    /// One-shot target path to scroll into view inside the tree pane.
+    pub scroll_to_path: Option<PathBuf>,
 }
 
 impl FolderTreeState {
@@ -54,6 +56,7 @@ impl FolderTreeState {
             children_cache: HashMap::new(),
             expanded: HashSet::new(),
             errors: HashMap::new(),
+            scroll_to_path: None,
         }
     }
 
@@ -93,6 +96,69 @@ impl FolderTreeState {
         self.expanded.insert(dir.to_path_buf());
         self.ensure_children(dir);
     }
+
+    /// Expands every ancestor of `target` in the drive tree and requests
+    /// scrolling the tree pane to reveal `target`.
+    pub fn reveal_path(&mut self, target: &Path) {
+        let normalized = normalize_windows_path(target);
+        let mut prefix_root: Option<PathBuf> = None;
+        let mut normal_parts: Vec<String> = Vec::new();
+
+        for comp in normalized.components() {
+            match comp {
+                Component::Prefix(prefix) => {
+                    let s = prefix.as_os_str().to_string_lossy();
+                    prefix_root = Some(PathBuf::from(format!("{}\\", s)));
+                }
+                Component::RootDir => {
+                    if prefix_root.is_none() {
+                        prefix_root = Some(PathBuf::from("\\"));
+                    }
+                }
+                Component::Normal(seg) => {
+                    normal_parts.push(seg.to_string_lossy().into_owned());
+                }
+                _ => {}
+            }
+        }
+
+        let Some(root_candidate) = prefix_root else {
+            return;
+        };
+
+        let mut current = self
+            .drives
+            .iter()
+            .find(|d| paths_equal_ci(&d.path, &root_candidate))
+            .map(|d| d.path.clone())
+            .unwrap_or(root_candidate);
+
+        for seg in &normal_parts {
+            self.expanded.insert(current.clone());
+            self.ensure_children(&current);
+
+            let next = self
+                .children_cache
+                .get(&current)
+                .and_then(|children| {
+                    children
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(seg))
+                        .map(|c| c.path.clone())
+                })
+                .unwrap_or_else(|| current.join(seg));
+            current = next;
+        }
+
+        self.scroll_to_path = Some(current);
+    }
+}
+
+/// Case-insensitive Windows path comparison with normalized trailing separators.
+pub fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    normalize_windows_path(a)
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&normalize_windows_path(b).to_string_lossy())
 }
 
 /// Renders the folder tree and returns every action triggered by the user.
@@ -163,25 +229,28 @@ pub fn render_folder_tree(
             ui.separator();
 
             // ---- Drives ---------------------------------------------------
-            egui::CollapsingHeader::new("PC / ドライブ")
-                .default_open(true)
-                .show(ui, |ui| {
-                    if state.drives.is_empty() {
-                        ui.colored_label(MUTED_TEXT, "ドライブが見つかりませんでした");
-                    } else {
-                        for drive in state.drives.clone() {
-                            render_drive_node(ui, state, &mut actions, current_location, &drive);
-                        }
+            let mut drives_header = egui::CollapsingHeader::new("PC / ドライブ").default_open(true);
+            if state.scroll_to_path.is_some() {
+                drives_header = drives_header.open(Some(true));
+            }
+            drives_header.show(ui, |ui| {
+                if state.drives.is_empty() {
+                    ui.colored_label(MUTED_TEXT, "ドライブが見つかりませんでした");
+                } else {
+                    for drive in state.drives.clone() {
+                        render_drive_node(ui, state, &mut actions, current_location, &drive);
                     }
-                });
+                }
+            });
         });
 
+    state.scroll_to_path = None;
     actions
 }
 
 fn is_active(current_location: Option<&BrowseLocation>, path: &Path) -> bool {
     current_location
-        .map(|location| location.path() == path)
+        .map(|location| paths_equal_ci(location.path(), path))
         .unwrap_or(false)
 }
 
@@ -227,7 +296,15 @@ fn render_drive_node(
 
         let response = ui
             .selectable_label(is_active(current_location, path), &drive.name)
-            .on_hover_text(format!("{} を開く", drive.name));
+            .on_hover_text(format!("{} — {} を開く", drive.name, drive.kind_label));
+        if state
+            .scroll_to_path
+            .as_deref()
+            .is_some_and(|p| paths_equal_ci(p, path))
+        {
+            response.scroll_to_me(Some(egui::Align::Center));
+            state.scroll_to_path = None;
+        }
         if response.clicked() {
             actions.push(FolderTreeAction::Navigate(BrowseLocation::Folder(
                 drive.path.clone(),
@@ -304,6 +381,14 @@ fn render_node(
         let response = ui
             .selectable_label(is_active(current_location, path), &label)
             .on_hover_text(&entry.name);
+        if state
+            .scroll_to_path
+            .as_deref()
+            .is_some_and(|p| paths_equal_ci(p, path))
+        {
+            response.scroll_to_me(Some(egui::Align::Center));
+            state.scroll_to_path = None;
+        }
         if response.clicked() {
             actions.push(FolderTreeAction::Navigate(location_for_path(path)));
         }
@@ -337,4 +422,73 @@ fn attach_context_menu(
             ui.close_menu();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "vixmodoki_tree_test_{}_{}_{}_{}",
+                tag,
+                std::process::id(),
+                seq,
+                nanos
+            ));
+            fs::create_dir_all(&path).expect("failed to create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn paths_equal_ci_normalizes_trailing_slashes_and_case() {
+        assert!(paths_equal_ci(
+            Path::new(r"c:\Pictures\Trip\"),
+            Path::new(r"C:\pictures\trip")
+        ));
+        assert!(paths_equal_ci(Path::new(r"c:\"), Path::new(r"C:\")));
+        assert!(!paths_equal_ci(
+            Path::new(r"C:\Pictures\A"),
+            Path::new(r"C:\Pictures\B")
+        ));
+    }
+
+    #[test]
+    fn reveal_path_expands_ancestors_and_sets_scroll_target() {
+        let g = TempDirGuard::new("reveal");
+        let parent = g.path.join("SubA");
+        let child = parent.join("SubB");
+        fs::create_dir_all(&child).unwrap();
+
+        let mut state = FolderTreeState::new(get_logical_drives());
+        state.reveal_path(&child);
+
+        assert!(state.expanded.iter().any(|p| paths_equal_ci(p, &g.path)));
+        assert!(state.expanded.iter().any(|p| paths_equal_ci(p, &parent)));
+        assert!(state
+            .scroll_to_path
+            .as_deref()
+            .is_some_and(|p| paths_equal_ci(p, &child)));
+    }
 }

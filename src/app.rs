@@ -15,7 +15,8 @@ use crate::fs_win::{
 };
 use crate::image_manager::{ImageManager, ImageStatus};
 use crate::model::{
-    filter_entries, format_file_size, sort_entries, BrowseLocation, MediaEntry, MediaKind,
+    filter_entries, format_file_size, normalize_windows_path, sort_entries, BrowseLocation,
+    MediaEntry, MediaKind,
 };
 use crate::thumb_manager::ThumbManager;
 use crate::ui::file_dialogs::{
@@ -142,6 +143,11 @@ impl ViXApp {
 
     /// Moves the browser to `loc`.
     pub fn navigate_to(&mut self, loc: BrowseLocation, record_history: bool) {
+        let loc = match loc {
+            BrowseLocation::Folder(p) => BrowseLocation::Folder(normalize_windows_path(&p)),
+            BrowseLocation::Archive(p) => BrowseLocation::Archive(normalize_windows_path(&p)),
+        };
+
         if record_history {
             if let Some(previous) = self.current_location.clone() {
                 self.back_stack.push(previous);
@@ -159,6 +165,7 @@ impl ViXApp {
             Ok(entries) => {
                 self.thumb_manager.on_location_changed();
                 self.image_manager.on_location_changed();
+                self.tree_state.reveal_path(&path);
                 self.entries = entries;
                 sort_entries(
                     &mut self.entries,

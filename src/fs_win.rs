@@ -39,7 +39,12 @@ pub fn get_logical_drives() -> Vec<DriveInfo> {
     #[cfg(windows)]
     {
         use windows::core::{HSTRING, PCWSTR};
-        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+        use windows::Win32::Storage::FileSystem::{
+            GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        };
+        use windows::Win32::System::Diagnostics::Debug::{
+            SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
+        };
 
         // Standard Win32 GetDriveTypeW return codes (WinBase.h).
         const DRIVE_REMOVABLE: u32 = 2;
@@ -54,33 +59,74 @@ pub fn get_logical_drives() -> Vec<DriveInfo> {
             return drives;
         }
 
+        // Suppress OS "Insert disk" popups while querying removable media labels.
+        let mut prev_error_mode = THREAD_ERROR_MODE(0);
+        let error_mode_changed = unsafe {
+            SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev_error_mode)).is_ok()
+        };
+
         for i in 0..26u32 {
             if bits & (1u32 << i) == 0 {
                 continue;
             }
             let letter = (b'A' as u32 + i) as u8 as char;
             let root_str = format!("{}:\\", letter);
+            let h = HSTRING::from(&root_str);
 
-            let drive_type = unsafe {
-                let h = HSTRING::from(&root_str);
-                GetDriveTypeW(PCWSTR(h.as_ptr()))
-            };
+            let drive_type = unsafe { GetDriveTypeW(PCWSTR(h.as_ptr())) };
 
             let kind_label: &'static str = match drive_type {
-                DRIVE_FIXED => "Local Disk",
-                DRIVE_REMOVABLE => "Removable",
-                DRIVE_REMOTE => "Network",
-                DRIVE_CDROM => "CD/DVD",
-                DRIVE_RAMDISK => "RAM Disk",
+                DRIVE_FIXED => "ローカル ディスク",
+                DRIVE_REMOVABLE => "リムーバブル ディスク",
+                DRIVE_REMOTE => "ネットワーク ドライブ",
+                DRIVE_CDROM => "CD/DVD ドライブ",
+                DRIVE_RAMDISK => "RAM ディスク",
                 // DRIVE_UNKNOWN (0) and DRIVE_NO_ROOT_DIR (1): skip.
                 _ => continue,
             };
 
+            // Query volume label only for fast local/removable/RAM drives so
+            // disconnected network drives or empty optical drives never stall.
+            let volume_label = if matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK)
+            {
+                let mut vol_buf = [0u16; 261];
+                let ok = unsafe {
+                    GetVolumeInformationW(
+                        PCWSTR(h.as_ptr()),
+                        Some(&mut vol_buf),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_ok()
+                };
+                if ok {
+                    let len = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+                    let label = String::from_utf16_lossy(&vol_buf[..len]).trim().to_string();
+                    if label.is_empty() {
+                        None
+                    } else {
+                        Some(label)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             drives.push(DriveInfo {
-                name: format!("{} ({}:)", kind_label, letter),
+                name: format_drive_display_name(volume_label.as_deref(), kind_label, letter),
                 path: PathBuf::from(root_str),
                 kind_label,
             });
+        }
+
+        if error_mode_changed {
+            unsafe {
+                let _ = SetThreadErrorMode(prev_error_mode, None);
+            }
         }
 
         drives
@@ -235,6 +281,19 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to launch explorer: {}", e))
 }
 
+/// Formats a drive display name using its Windows volume label when present,
+/// falling back to `kind_label` (e.g. `"Windows (C:)"` or `"ローカル ディスク (D:)"`).
+pub fn format_drive_display_name(
+    volume_label: Option<&str>,
+    kind_label: &str,
+    letter: char,
+) -> String {
+    match volume_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(label) => format!("{} ({}:)", label, letter),
+        None => format!("{} ({}:)", kind_label, letter),
+    }
+}
+
 /// Formats a Unix timestamp (`seconds since 1970-01-01 UTC`) in the host
 /// Windows local timezone as `YYYY/MM/DD HH:MM` (or `YYYY/MM/DD HH:MM:SS`
 /// when `include_seconds` is `true`). Returns `"-"` for `<= 0`.
@@ -347,5 +406,25 @@ mod tests {
         let long = format_modified_local(1_700_000_000, true);
         assert_eq!(long.len(), 19);
         assert_eq!(long.as_bytes()[16], b':');
+    }
+
+    #[test]
+    fn format_drive_display_name_prefers_volume_label() {
+        assert_eq!(
+            format_drive_display_name(Some("Windows"), "ローカル ディスク", 'C'),
+            "Windows (C:)"
+        );
+        assert_eq!(
+            format_drive_display_name(Some("  DataSSD  "), "ローカル ディスク", 'F'),
+            "DataSSD (F:)"
+        );
+        assert_eq!(
+            format_drive_display_name(Some("   "), "ローカル ディスク", 'D'),
+            "ローカル ディスク (D:)"
+        );
+        assert_eq!(
+            format_drive_display_name(None, "ネットワーク ドライブ", 'Z'),
+            "ネットワーク ドライブ (Z:)"
+        );
     }
 }
