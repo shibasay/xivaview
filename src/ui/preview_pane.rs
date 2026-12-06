@@ -24,6 +24,14 @@ pub enum PreviewAction {
     OpenExternal,
     /// Reveal the entry in Explorer.
     RevealInExplorer,
+    /// Rename the current file.
+    Rename,
+    /// Move the current file to another folder.
+    Move,
+    /// Copy the current file to another folder.
+    Copy,
+    /// Move the current file to the Recycle Bin.
+    Delete,
 }
 
 /// Renders the preview pane for `entry` and returns every action triggered by
@@ -132,6 +140,30 @@ fn render_action_buttons(
             actions.push(PreviewAction::RevealInExplorer);
         }
     });
+
+    if entry.source.as_file_path().is_some() {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("リネーム (F2)").clicked() {
+                actions.push(PreviewAction::Rename);
+            }
+            if ui.button("移動 (M)").clicked() {
+                actions.push(PreviewAction::Move);
+            }
+            if ui.button("コピー (C)").clicked() {
+                actions.push(PreviewAction::Copy);
+            }
+            if ui
+                .button(
+                    egui::RichText::new("ゴミ箱 (Del)")
+                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                )
+                .clicked()
+            {
+                actions.push(PreviewAction::Delete);
+            }
+        });
+    }
 }
 
 fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry, metadata: Option<&ImageMetadata>) {

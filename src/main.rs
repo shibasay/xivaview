@@ -5,6 +5,7 @@ mod archive;
 mod config;
 mod decoder;
 mod exif_info;
+mod file_ops;
 mod fonts;
 mod fs_win;
 mod image_manager;

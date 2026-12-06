@@ -31,6 +31,14 @@ pub enum GridAction {
     OpenDetached(usize),
     /// Reveal the file at `filtered_pos` in Explorer.
     RevealInExplorer(usize),
+    /// Rename the file at `filtered_pos`.
+    Rename(usize),
+    /// Move the file at `filtered_pos` to another folder.
+    Move(usize),
+    /// Copy the file at `filtered_pos` to another folder.
+    Copy(usize),
+    /// Move the file at `filtered_pos` to the Recycle Bin.
+    Delete(usize),
 }
 
 /// Number of whole columns that fit in `available_width`.
@@ -255,9 +263,34 @@ fn render_card(
             actions.push(GridAction::OpenDetached(filtered_pos));
             ui.close_menu();
         }
-        if entry.source.as_file_path().is_some() && ui.button("Explorer で表示").clicked() {
-            actions.push(GridAction::RevealInExplorer(filtered_pos));
-            ui.close_menu();
+        if entry.source.as_file_path().is_some() {
+            if ui.button("Explorer で表示").clicked() {
+                actions.push(GridAction::RevealInExplorer(filtered_pos));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("名前の変更 (F2)").clicked() {
+                actions.push(GridAction::Rename(filtered_pos));
+                ui.close_menu();
+            }
+            if ui.button("フォルダへ移動… (M)").clicked() {
+                actions.push(GridAction::Move(filtered_pos));
+                ui.close_menu();
+            }
+            if ui.button("フォルダへコピー… (C)").clicked() {
+                actions.push(GridAction::Copy(filtered_pos));
+                ui.close_menu();
+            }
+            if ui
+                .button(
+                    egui::RichText::new("ゴミ箱へ移動 (Del)")
+                        .color(egui::Color32::from_rgb(255, 130, 130)),
+                )
+                .clicked()
+            {
+                actions.push(GridAction::Delete(filtered_pos));
+                ui.close_menu();
+            }
         }
     });
 }

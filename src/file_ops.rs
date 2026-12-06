@@ -1,0 +1,419 @@
+//! File operations for `ViXmodoki` (recycle-bin deletion, rename, copy, move,
+//! and native folder picking).
+
+use std::path::{Path, PathBuf};
+
+/// Characters forbidden in Windows file names.
+const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
+
+/// Windows reserved DOS device names.
+const RESERVED_WORDS: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+
+/// Indexed Windows reserved device prefixes (`COM1`..=`COM9`, `LPT1`..=`LPT9`).
+const RESERVED_INDEXED_PREFIXES: &[&str] = &["COM", "LPT"];
+
+/// Fallback suffix index when `1..=10_000` are all taken.
+const FALLBACK_INDEX: usize = 10_001;
+
+/// Returns `true` if `stem` matches a Windows reserved device name.
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+
+    if RESERVED_WORDS.iter().any(|word| *word == upper) {
+        return true;
+    }
+
+    RESERVED_INDEXED_PREFIXES.iter().any(|prefix| {
+        let Some(rest) = upper.strip_prefix(prefix) else {
+            return false;
+        };
+        let mut chars = rest.chars();
+        matches!((chars.next(), chars.next()), (Some('1'..='9'), None))
+    })
+}
+
+/// Validates a new file name against Windows naming rules.
+pub fn validate_new_filename(name: &str) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("ファイル名を入力してください".to_string());
+    }
+
+    if name == "." || name == ".." {
+        return Err("'.' や '..' はファイル名に使用できません".to_string());
+    }
+
+    if name.contains('/') || name.contains('\\') {
+        return Err("ファイル名に '/' や '\\' は使用できません".to_string());
+    }
+
+    if name.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+        return Err(
+            "ファイル名に使用できない文字 (< > : \" / \\ | ? *) が含まれています".to_string(),
+        );
+    }
+
+    if name.chars().any(|c| c < '\u{20}') {
+        return Err("ファイル名に制御文字は使用できません".to_string());
+    }
+
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("ファイル名の末尾にピリオドや空白は使用できません".to_string());
+    }
+
+    let stem = name.split('.').next().unwrap_or("");
+    if is_windows_reserved_name(stem) {
+        return Err(format!(
+            "'{}' は Windows の予約語のため使用できません",
+            stem
+        ));
+    }
+
+    Ok(name.to_string())
+}
+
+/// Computes a non-colliding destination path under `dest_dir` by appending
+/// `" (1)"`, `" (2)"`, ... before the extension when necessary.
+pub fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dest_dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let path = Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string());
+
+    for i in 1..=10_000usize {
+        let generated = match &ext {
+            Some(e) => format!("{} ({}).{}", stem, i, e),
+            None => format!("{} ({})", stem, i),
+        };
+        let trial = dest_dir.join(generated);
+        if !trial.exists() {
+            return trial;
+        }
+    }
+
+    let fallback = match &ext {
+        Some(e) => format!("{}_{}.{}", stem, FALLBACK_INDEX, e),
+        None => format!("{}_{}", stem, FALLBACK_INDEX),
+    };
+    dest_dir.join(fallback)
+}
+
+/// Sends `path` to the Windows Recycle Bin.
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("ファイルが見つかりません: {}", path.display()));
+    }
+
+    trash::delete(path).map_err(|e| format!("ゴミ箱への移動に失敗しました: {}", e))
+}
+
+/// Renames `path` in-place to `new_name` within the same parent folder.
+pub fn rename_file(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let validated = validate_new_filename(new_name)?;
+
+    if !path.exists() {
+        return Err(format!("ファイルが見つかりません: {}", path.display()));
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "親フォルダを取得できませんでした".to_string())?;
+
+    let target = parent.join(&validated);
+
+    if target == path {
+        return Ok(target);
+    }
+
+    let is_case_only = path
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&target.to_string_lossy());
+
+    if target.exists() && !is_case_only {
+        return Err(format!("同名のファイルが既に存在します: {}", validated));
+    }
+
+    std::fs::rename(path, &target)
+        .map_err(|e| format!("名前の変更に失敗しました: {}", e))?;
+
+    Ok(target)
+}
+
+/// Copies `src` into `dest_dir`, avoiding overwrites with numbered suffixes.
+pub fn copy_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !src.is_file() {
+        return Err(format!("コピー元がファイルではありません: {}", src.display()));
+    }
+    if !dest_dir.is_dir() {
+        return Err(format!("コピー先フォルダが存在しません: {}", dest_dir.display()));
+    }
+
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "ファイル名の取得に失敗しました".to_string())?;
+
+    let dst = unique_dest_path(dest_dir, file_name);
+
+    std::fs::copy(src, &dst).map_err(|e| format!("コピーに失敗しました: {}", e))?;
+
+    Ok(dst)
+}
+
+/// Moves `src` into `dest_dir`, falling back to copy + remove across volumes.
+pub fn move_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !src.is_file() {
+        return Err(format!("移動元がファイルではありません: {}", src.display()));
+    }
+    if !dest_dir.is_dir() {
+        return Err(format!("移動先フォルダが存在しません: {}", dest_dir.display()));
+    }
+
+    if let Some(parent) = src.parent() {
+        if parent == dest_dir
+            || parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
+        {
+            return Err("移動先が現在のフォルダと同じです".to_string());
+        }
+    }
+
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "ファイル名の取得に失敗しました".to_string())?;
+
+    let dst = unique_dest_path(dest_dir, file_name);
+
+    if std::fs::rename(src, &dst).is_ok() {
+        return Ok(dst);
+    }
+
+    if let Err(e) = std::fs::copy(src, &dst) {
+        let _ = std::fs::remove_file(&dst);
+        return Err(format!("移動(コピー)に失敗しました: {}", e));
+    }
+
+    if let Err(e) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(&dst);
+        return Err(format!("移動元の削除に失敗しました: {}", e));
+    }
+
+    Ok(dst)
+}
+
+/// Opens a native Windows folder picker dialog.
+pub fn pick_destination_folder(initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+
+    dialog.pick_folder()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+
+            let mut created = None;
+            for attempt in 0u32..1_000u32 {
+                let path = std::env::temp_dir().join(format!(
+                    "vixmodoki_file_ops_test_{}_{}_{}_{}",
+                    tag,
+                    std::process::id(),
+                    seq,
+                    nanos + u128::from(attempt)
+                ));
+                if fs::create_dir(&path).is_ok() {
+                    created = Some(path);
+                    break;
+                }
+            }
+
+            let path = created.expect("一時ディレクトリを作成できませんでした");
+            Self { path }
+        }
+
+        fn root(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn validate_accepts_normal_names() {
+        assert!(validate_new_filename("report.pdf").is_ok());
+        assert!(validate_new_filename("image_v2.png").is_ok());
+        assert!(validate_new_filename("my file.txt").is_ok());
+        assert!(validate_new_filename("archive.tar.gz").is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_japanese_names() {
+        assert!(validate_new_filename("報告書.pdf").is_ok());
+        assert!(validate_new_filename("資料（案）.xlsx").is_ok());
+        assert!(validate_new_filename("スクリーンショット2024.png").is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_empty_and_dot_entries() {
+        assert!(validate_new_filename("").is_err());
+        assert!(validate_new_filename("   ").is_err());
+        assert!(validate_new_filename(".").is_err());
+        assert!(validate_new_filename("..").is_err());
+    }
+
+    #[test]
+    fn validate_rejects_separators_forbidden_and_control_chars() {
+        assert!(validate_new_filename("folder/file.txt").is_err());
+        assert!(validate_new_filename("folder\\file.txt").is_err());
+        assert!(validate_new_filename("a:b.txt").is_err());
+        assert!(validate_new_filename("a*b.txt").is_err());
+        assert!(validate_new_filename("a?b.txt").is_err());
+        assert!(validate_new_filename("a<b.txt").is_err());
+        assert!(validate_new_filename("a>b.txt").is_err());
+        assert!(validate_new_filename("a\"b.txt").is_err());
+        assert!(validate_new_filename("a|b.txt").is_err());
+        assert!(validate_new_filename("report.").is_err());
+        assert!(validate_new_filename("report ").is_err());
+        assert!(validate_new_filename("a\tb.txt").is_err());
+    }
+
+    #[test]
+    fn validate_rejects_reserved_names() {
+        assert!(validate_new_filename("CON").is_err());
+        assert!(validate_new_filename("PRN.txt").is_err());
+        assert!(validate_new_filename("aux.log").is_err());
+        assert!(validate_new_filename("nul.jpg").is_err());
+        assert!(validate_new_filename("COM1.png").is_err());
+        assert!(validate_new_filename("com9.txt").is_err());
+        assert!(validate_new_filename("LPT1.txt").is_err());
+        assert!(validate_new_filename("lpt9.png").is_err());
+
+        assert!(validate_new_filename("CONSOLE.log").is_ok());
+        assert!(validate_new_filename("COMA.txt").is_ok());
+        assert!(validate_new_filename("COM.txt").is_ok());
+    }
+
+    #[test]
+    fn unique_dest_path_numbers_existing_files() {
+        let g = TempDirGuard::new("unique_dup");
+        let dir = g.root();
+
+        let first = unique_dest_path(dir, "data.txt");
+        assert_eq!(first.file_name().unwrap(), "data.txt");
+        fs::write(&first, b"x").unwrap();
+
+        let second = unique_dest_path(dir, "data.txt");
+        assert_eq!(second.file_name().unwrap(), "data (1).txt");
+        fs::write(&second, b"x").unwrap();
+
+        let third = unique_dest_path(dir, "data.txt");
+        assert_eq!(third.file_name().unwrap(), "data (2).txt");
+
+        let no_ext1 = unique_dest_path(dir, "Makefile");
+        fs::write(&no_ext1, b"x").unwrap();
+        let no_ext2 = unique_dest_path(dir, "Makefile");
+        assert_eq!(no_ext2.file_name().unwrap(), "Makefile (1)");
+    }
+
+    #[test]
+    fn rename_file_works_and_handles_duplicates_and_case() {
+        let g = TempDirGuard::new("rename");
+        let dir = g.root();
+
+        let src = dir.join("old.txt");
+        let other = dir.join("other.txt");
+        fs::write(&src, b"content").unwrap();
+        fs::write(&other, b"other").unwrap();
+
+        let err = rename_file(&src, "other.txt").unwrap_err();
+        assert!(err.contains("同名のファイル"));
+
+        let dst = rename_file(&src, "new.txt").expect("リネームに失敗しました");
+        assert_eq!(dst.file_name().unwrap(), "new.txt");
+        assert!(dst.exists());
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "content");
+
+        let upper = rename_file(&dst, "NEW.txt").expect("大文字小文字変更に失敗しました");
+        assert!(upper.exists());
+    }
+
+    #[test]
+    fn copy_file_to_dir_keeps_source_and_avoids_overwriting() {
+        let g = TempDirGuard::new("copy");
+        let dir = g.root();
+
+        let src = dir.join("photo.png");
+        fs::write(&src, b"fake").unwrap();
+
+        let dst = copy_file_to_dir(&src, dir).expect("コピーに失敗しました");
+        assert_eq!(dst.file_name().unwrap(), "photo (1).png");
+        assert!(src.exists());
+        assert!(dst.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"fake");
+    }
+
+    #[test]
+    fn move_file_to_dir_moves_and_rejects_same_directory() {
+        let g = TempDirGuard::new("move");
+        let dir = g.root();
+        let dest_dir = dir.join("dest");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let src = dir.join("source.txt");
+        fs::write(&src, b"body").unwrap();
+
+        let err = move_file_to_dir(&src, dir).unwrap_err();
+        assert!(err.contains("現在のフォルダと同じ"));
+
+        let dst = move_file_to_dir(&src, &dest_dir).expect("移動に失敗しました");
+        assert_eq!(dst.file_name().unwrap(), "source.txt");
+        assert!(dst.exists());
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "body");
+
+        // 衝突時の採番確認
+        let src2 = dir.join("source.txt");
+        fs::write(&src2, b"second").unwrap();
+        let dst2 = move_file_to_dir(&src2, &dest_dir).expect("衝突回避移動に失敗しました");
+        assert_eq!(dst2.file_name().unwrap(), "source (1).txt");
+        assert!(dst2.exists());
+        assert!(!src2.exists());
+    }
+}

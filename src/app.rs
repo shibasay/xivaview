@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::archive::list_archive_media;
 use crate::config::{save_config, AppConfig};
+use crate::file_ops::{
+    copy_file_to_dir, move_file_to_dir, move_to_recycle_bin, pick_destination_folder, rename_file,
+};
 use crate::fs_win::{
     get_logical_drives, list_folder_media, open_with_default_app, reveal_in_explorer,
 };
@@ -14,6 +17,9 @@ use crate::model::{
     filter_entries, format_file_size, sort_entries, BrowseLocation, MediaEntry, MediaKind,
 };
 use crate::thumb_manager::ThumbManager;
+use crate::ui::file_dialogs::{
+    render_file_dialog, FileDialogAction, FileDialogState, TransferMode,
+};
 use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
 use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
@@ -67,6 +73,8 @@ pub struct ViXApp {
     pub main_viewer_state: ViewerState,
     /// View state for the detached viewer window.
     pub detached_viewer_state: ViewerState,
+    /// Modal dialog state for delete / rename / move / copy operations.
+    pub file_dialog: FileDialogState,
 }
 
 impl ViXApp {
@@ -107,6 +115,7 @@ impl ViXApp {
             image_manager: ImageManager::new(ctx),
             main_viewer_state: ViewerState::default(),
             detached_viewer_state: ViewerState::default(),
+            file_dialog: FileDialogState::None,
         };
 
         if let Some(location) = initial_location {
@@ -203,10 +212,180 @@ impl ViXApp {
         if let BrowseLocation::Folder(path) = &location {
             self.tree_state.invalidate_dir(path);
         }
+        self.tree_state.refresh_drives();
         self.thumb_manager.on_location_changed();
         self.image_manager.on_location_changed();
 
         self.navigate_to(location, false);
+    }
+
+    fn reload_after_file_op(&mut self, prefer_path: Option<&Path>, fallback_pos: Option<usize>) {
+        let Some(BrowseLocation::Folder(dir)) = self.current_location.clone() else {
+            return;
+        };
+
+        let Ok(entries) = list_folder_media(&dir) else {
+            self.reload_current_location();
+            return;
+        };
+
+        self.tree_state.invalidate_dir(&dir);
+        self.image_manager.on_location_changed();
+
+        self.entries = entries;
+        sort_entries(
+            &mut self.entries,
+            self.config.sort_key,
+            self.config.sort_order,
+        );
+        self.apply_filter();
+
+        if self.filtered_indices.is_empty() {
+            self.selected_filtered_pos = None;
+            self.in_window_viewer = false;
+            self.close_detached_viewer();
+            return;
+        }
+
+        let new_pos = prefer_path
+            .and_then(|target| {
+                self.filtered_indices.iter().position(|&idx| {
+                    self.entries
+                        .get(idx)
+                        .and_then(|e| e.source.as_file_path())
+                        .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()))
+                })
+            })
+            .or_else(|| fallback_pos.map(|p| p.min(self.filtered_indices.len() - 1)))
+            .unwrap_or(0);
+
+        self.selected_filtered_pos = Some(new_pos);
+
+        if self.detached_viewer_open {
+            if let Some(detached_entry) = self.detached_entry.clone() {
+                if let Some(detached_pos) = self.filtered_indices.iter().position(|&idx| {
+                    self.entries
+                        .get(idx)
+                        .is_some_and(|e| e.source == detached_entry.source)
+                }) {
+                    self.detached_pos = Some(detached_pos);
+                    self.detached_entry = self.entry_at(detached_pos).cloned();
+                } else {
+                    self.detached_pos = Some(new_pos);
+                    self.detached_entry = self.entry_at(new_pos).cloned();
+                }
+            }
+        }
+    }
+
+    fn open_delete_dialog_for_pos(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        match entry.source.as_file_path() {
+            Some(path) => self.file_dialog.open_delete(path.to_path_buf(), entry.name),
+            None => self.status_message = "書庫内のファイルは削除できません".to_string(),
+        }
+    }
+
+    fn open_rename_dialog_for_pos(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        match entry.source.as_file_path() {
+            Some(path) => self.file_dialog.open_rename(path.to_path_buf(), entry.name),
+            None => self.status_message = "書庫内のファイル名は変更できません".to_string(),
+        }
+    }
+
+    fn open_transfer_dialog_for_pos(&mut self, mode: TransferMode, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        match entry.source.as_file_path() {
+            Some(path) => self
+                .file_dialog
+                .open_transfer(mode, path.to_path_buf(), entry.name),
+            None => self.status_message = "書庫内のファイルは移動・コピーできません".to_string(),
+        }
+    }
+
+    fn execute_transfer(&mut self, mode: TransferMode, src: PathBuf, dest_dir: PathBuf) {
+        let res = match mode {
+            TransferMode::Move => move_file_to_dir(&src, &dest_dir),
+            TransferMode::Copy => copy_file_to_dir(&src, &dest_dir),
+        };
+        match res {
+            Ok(dst) => {
+                self.tree_state.invalidate_dir(&dest_dir);
+                self.file_dialog.close();
+                let name = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                match mode {
+                    TransferMode::Move => {
+                        self.reload_after_file_op(None, self.selected_filtered_pos);
+                        self.status_message = format!("移動しました: {} → {}", name, dest_dir.display());
+                    }
+                    TransferMode::Copy => {
+                        if self
+                            .current_location
+                            .as_ref()
+                            .is_some_and(|l| l.path() == dest_dir.as_path())
+                        {
+                            self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
+                        }
+                        self.status_message = format!("コピーしました: {} → {}", name, dest_dir.display());
+                    }
+                }
+            }
+            Err(err) => self.file_dialog.set_error(err),
+        }
+    }
+
+    fn handle_file_dialog_action(&mut self, action: FileDialogAction, ctx: &egui::Context) {
+        match action {
+            FileDialogAction::ExecuteDelete(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                match move_to_recycle_bin(&path) {
+                    Ok(()) => {
+                        self.file_dialog.close();
+                        self.reload_after_file_op(None, self.selected_filtered_pos);
+                        self.status_message = format!("ゴミ箱へ移動しました: {}", name);
+                    }
+                    Err(err) => self.file_dialog.set_error(err),
+                }
+            }
+            FileDialogAction::ExecuteRename { path, new_name } => {
+                match rename_file(&path, &new_name) {
+                    Ok(new_path) => {
+                        self.file_dialog.close();
+                        self.reload_after_file_op(Some(&new_path), self.selected_filtered_pos);
+                        self.status_message = format!("名前を変更しました: {}", new_name);
+                    }
+                    Err(err) => self.file_dialog.set_error(err),
+                }
+            }
+            FileDialogAction::ExecuteTransfer {
+                mode,
+                src,
+                dest_dir,
+            } => self.execute_transfer(mode, src, dest_dir),
+            FileDialogAction::PickFolderForTransfer { mode, src } => {
+                let title = format!("{}先フォルダを選択", mode.label());
+                let initial = self.current_location.as_ref().map(|l| l.path());
+                if let Some(dest_dir) = pick_destination_folder(initial, &title) {
+                    self.execute_transfer(mode, src, dest_dir);
+                }
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// Recomputes [`Self::filtered_indices`] from [`Self::filter_query`].
@@ -397,23 +576,29 @@ impl ViXApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if self.file_dialog.is_open() || ctx.wants_keyboard_input() {
             return;
         }
 
-        let (alt, left, right, up, down, esc, f5, enter, backspace) = ctx.input(|input| {
-            (
-                input.modifiers.alt,
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::Escape),
-                input.key_pressed(egui::Key::F5),
-                input.key_pressed(egui::Key::Enter),
-                input.key_pressed(egui::Key::Backspace),
-            )
-        });
+        let (ctrl, alt, left, right, up, down, esc, f5, enter, backspace, del, f2, key_m, key_c) =
+            ctx.input(|input| {
+                (
+                    input.modifiers.ctrl,
+                    input.modifiers.alt,
+                    input.key_pressed(egui::Key::ArrowLeft),
+                    input.key_pressed(egui::Key::ArrowRight),
+                    input.key_pressed(egui::Key::ArrowUp),
+                    input.key_pressed(egui::Key::ArrowDown),
+                    input.key_pressed(egui::Key::Escape),
+                    input.key_pressed(egui::Key::F5),
+                    input.key_pressed(egui::Key::Enter),
+                    input.key_pressed(egui::Key::Backspace),
+                    input.key_pressed(egui::Key::Delete),
+                    input.key_pressed(egui::Key::F2),
+                    input.key_pressed(egui::Key::M),
+                    input.key_pressed(egui::Key::C),
+                )
+            });
 
         if left && alt {
             self.go_back();
@@ -461,6 +646,28 @@ impl ViXApp {
         }
         if backspace {
             self.go_up();
+        }
+        if !ctrl && !alt {
+            if del {
+                if let Some(pos) = self.selected_filtered_pos {
+                    self.open_delete_dialog_for_pos(pos);
+                }
+            }
+            if f2 {
+                if let Some(pos) = self.selected_filtered_pos {
+                    self.open_rename_dialog_for_pos(pos);
+                }
+            }
+            if key_m {
+                if let Some(pos) = self.selected_filtered_pos {
+                    self.open_transfer_dialog_for_pos(TransferMode::Move, pos);
+                }
+            }
+            if key_c {
+                if let Some(pos) = self.selected_filtered_pos {
+                    self.open_transfer_dialog_for_pos(TransferMode::Copy, pos);
+                }
+            }
         }
     }
 
@@ -547,6 +754,10 @@ impl ViXApp {
                 GridAction::Activate(pos) => self.activate_pos(pos),
                 GridAction::OpenDetached(pos) => self.open_detached(pos),
                 GridAction::RevealInExplorer(pos) => self.reveal_at(pos),
+                GridAction::Rename(pos) => self.open_rename_dialog_for_pos(pos),
+                GridAction::Move(pos) => self.open_transfer_dialog_for_pos(TransferMode::Move, pos),
+                GridAction::Copy(pos) => self.open_transfer_dialog_for_pos(TransferMode::Copy, pos),
+                GridAction::Delete(pos) => self.open_delete_dialog_for_pos(pos),
             }
         }
         ctx.request_repaint();
@@ -578,6 +789,26 @@ impl ViXApp {
                         self.reveal_at(pos);
                     }
                 }
+                PreviewAction::Rename => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_rename_dialog_for_pos(pos);
+                    }
+                }
+                PreviewAction::Move => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_transfer_dialog_for_pos(TransferMode::Move, pos);
+                    }
+                }
+                PreviewAction::Copy => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_transfer_dialog_for_pos(TransferMode::Copy, pos);
+                    }
+                }
+                PreviewAction::Delete => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_delete_dialog_for_pos(pos);
+                    }
+                }
             }
         }
         ctx.request_repaint();
@@ -600,6 +831,15 @@ impl ViXApp {
 
         if self.detached_viewer_open {
             self.render_detached_viewer(ctx);
+        }
+
+        if let Some(action) = render_file_dialog(
+            ctx,
+            &mut self.file_dialog,
+            &self.config.favorites,
+            &self.config.recent_folders,
+        ) {
+            self.handle_file_dialog_action(action, ctx);
         }
     }
 
@@ -721,6 +961,7 @@ impl ViXApp {
                 let chrome = ViewerChromeOptions {
                     is_detached: false,
                     index_display: &index_display,
+                    input_blocked: self.file_dialog.is_open(),
                 };
 
                 let actions = render_viewer(
@@ -752,6 +993,11 @@ impl ViXApp {
                             }
                             self.open_detached(selected_pos);
                             self.in_window_viewer = false;
+                        }
+                        ViewerAction::DeleteCurrent => {
+                            if let Some(pos) = self.selected_filtered_pos {
+                                self.open_delete_dialog_for_pos(pos);
+                            }
                         }
                     }
                 }
@@ -877,6 +1123,7 @@ impl ViXApp {
                         let chrome = ViewerChromeOptions {
                             is_detached: true,
                             index_display: &index_display,
+                            input_blocked: false,
                         };
 
                         let actions = render_viewer(
@@ -899,6 +1146,7 @@ impl ViXApp {
                                 ViewerAction::Prev => self.detached_goto_prev(),
                                 ViewerAction::Next => self.detached_goto_next(),
                                 ViewerAction::PopOutDetached => {}
+                                ViewerAction::DeleteCurrent => {}
                             }
                         }
                     });

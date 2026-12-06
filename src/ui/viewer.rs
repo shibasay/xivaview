@@ -131,6 +131,8 @@ pub enum ViewerAction {
     Next,
     /// Open the current image in a dedicated detached window.
     PopOutDetached,
+    /// Request deletion (to Recycle Bin) of the current image.
+    DeleteCurrent,
 }
 
 /// Presentation options for the viewer chrome.
@@ -140,6 +142,8 @@ pub struct ViewerChromeOptions<'a> {
     pub is_detached: bool,
     /// Position label, e.g. `"3 / 42"`.
     pub index_display: &'a str,
+    /// `true` when a modal dialog owns keyboard/wheel focus.
+    pub input_blocked: bool,
 }
 
 /// Paints `tex_id` into `rect`, rotating it by `rotation_quarters` (×90° CW)
@@ -402,6 +406,18 @@ pub fn render_viewer(
                         toggle_fullscreen = true;
                     }
 
+                    if !chrome.is_detached
+                        && entry.is_some_and(|e| e.source.as_file_path().is_some())
+                        && ui
+                            .button(
+                                egui::RichText::new("削除 (Del)")
+                                    .color(Color32::from_rgb(255, 140, 140)),
+                            )
+                            .clicked()
+                    {
+                        actions.push(ViewerAction::DeleteCurrent);
+                    }
+
                     if !chrome.is_detached && ui.button("別ウィンドウで開く").clicked() {
                         actions.push(ViewerAction::PopOutDetached);
                     }
@@ -434,7 +450,7 @@ pub fn render_viewer(
     };
 
     // ── Keyboard shortcuts (read inputs first, apply viewport commands after) ─
-    if !ctx.wants_keyboard_input() {
+    if !chrome.input_blocked && !ctx.wants_keyboard_input() {
         let (
             esc,
             prev_k,
@@ -446,6 +462,7 @@ pub fn render_viewer(
             rot_k,
             exif_k,
             f11_k,
+            del_k,
             hover_pos,
         ) = ctx.input(|i| {
             (
@@ -459,6 +476,7 @@ pub fn render_viewer(
                 i.key_pressed(egui::Key::R),
                 i.key_pressed(egui::Key::I),
                 i.key_pressed(egui::Key::F11),
+                i.key_pressed(egui::Key::Delete),
                 i.pointer.hover_pos(),
             )
         });
@@ -498,6 +516,9 @@ pub fn render_viewer(
         if f11_k {
             toggle_fullscreen = true;
         }
+        if del_k && !chrome.is_detached && entry.is_some_and(|e| e.source.as_file_path().is_some()) {
+            actions.push(ViewerAction::DeleteCurrent);
+        }
     }
 
     if toggle_fullscreen {
@@ -506,7 +527,7 @@ pub fn render_viewer(
     }
 
     // ── Mouse interactions ──────────────────────────────────────────────────
-    if response.hovered() {
+    if !chrome.input_blocked && response.hovered() {
         let (ctrl, smooth_y, raw_y, hover_pos) = ctx.input(|i| {
             (
                 i.modifiers.ctrl,
@@ -528,7 +549,7 @@ pub fn render_viewer(
         }
     }
 
-    if response.dragged() {
+    if !chrome.input_blocked && response.dragged() {
         if state.fit_mode {
             state.zoom = effective_scale;
             state.fit_mode = false;
@@ -536,7 +557,7 @@ pub fn render_viewer(
         state.pan += response.drag_delta();
     }
 
-    if response.double_clicked() {
+    if !chrome.input_blocked && response.double_clicked() {
         if state.fit_mode {
             state.set_actual_size(actual_pixel_scale);
         } else {

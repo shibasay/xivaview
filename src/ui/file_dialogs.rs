@@ -1,0 +1,496 @@
+//! Modal dialogs used by `ViXmodoki` for file operations: recycle-bin delete
+//! confirmation, inline rename, and destination folder selection for move/copy.
+
+use std::path::PathBuf;
+
+use egui::{Color32, RichText};
+
+/// Colour used for inline error messages inside dialogs.
+const ERROR_COLOR: Color32 = Color32::from_rgb(255, 110, 110);
+
+/// Direction of a pending file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferMode {
+    /// Move the selected file into another folder.
+    Move,
+    /// Copy the selected file into another folder.
+    Copy,
+}
+
+impl TransferMode {
+    /// Human-readable Japanese label for UI headings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Move => "移動",
+            Self::Copy => "コピー",
+        }
+    }
+}
+
+/// Active modal dialog state.
+#[derive(Debug, Default)]
+pub enum FileDialogState {
+    /// No dialog is visible.
+    #[default]
+    None,
+    /// Confirmation prompt before moving a file to the Recycle Bin.
+    ConfirmDelete {
+        source_path: PathBuf,
+        display_name: String,
+        error: Option<String>,
+    },
+    /// Inline rename modal.
+    Rename {
+        source_path: PathBuf,
+        original_name: String,
+        input: String,
+        error: Option<String>,
+        focus_requested: bool,
+    },
+    /// Destination picker modal for move / copy.
+    ChooseTransferDest {
+        mode: TransferMode,
+        source_path: PathBuf,
+        display_name: String,
+        error: Option<String>,
+    },
+}
+
+impl FileDialogState {
+    /// Returns `true` when any modal file dialog is open.
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Closes any active dialog.
+    pub fn close(&mut self) {
+        *self = Self::None;
+    }
+
+    /// Opens the Recycle Bin confirmation dialog for `path`.
+    pub fn open_delete(&mut self, path: PathBuf, display_name: String) {
+        *self = Self::ConfirmDelete {
+            source_path: path,
+            display_name,
+            error: None,
+        };
+    }
+
+    /// Opens the rename modal pre-filled with `original_name`.
+    pub fn open_rename(&mut self, path: PathBuf, original_name: String) {
+        *self = Self::Rename {
+            source_path: path,
+            input: original_name.clone(),
+            original_name,
+            error: None,
+            focus_requested: true,
+        };
+    }
+
+    /// Opens the move/copy destination selector modal for `path`.
+    pub fn open_transfer(&mut self, mode: TransferMode, path: PathBuf, display_name: String) {
+        *self = Self::ChooseTransferDest {
+            mode,
+            source_path: path,
+            display_name,
+            error: None,
+        };
+    }
+
+    /// Attaches an error message to whichever dialog is currently open.
+    pub fn set_error(&mut self, msg: String) {
+        match self {
+            Self::ConfirmDelete { error, .. }
+            | Self::Rename { error, .. }
+            | Self::ChooseTransferDest { error, .. } => *error = Some(msg),
+            Self::None => {}
+        }
+    }
+}
+
+/// Action returned by [`render_file_dialog`] to the host application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileDialogAction {
+    ExecuteDelete(PathBuf),
+    ExecuteRename { path: PathBuf, new_name: String },
+    ExecuteTransfer { mode: TransferMode, src: PathBuf, dest_dir: PathBuf },
+    PickFolderForTransfer { mode: TransferMode, src: PathBuf },
+}
+
+/// Renders the currently open modal file dialog and returns any user action.
+pub fn render_file_dialog(
+    ctx: &egui::Context,
+    state: &mut FileDialogState,
+    favorites: &[PathBuf],
+    recent: &[PathBuf],
+) -> Option<FileDialogAction> {
+    if !state.is_open() {
+        return None;
+    }
+
+    let mut action: Option<FileDialogAction> = None;
+    let mut should_close = false;
+
+    let (enter_pressed, esc_pressed) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+
+    let screen_rect = ctx.screen_rect();
+
+    // Dimmed backdrop absorbing clicks behind the modal dialog.
+    egui::Area::new(egui::Id::new("vix_file_dialog_backdrop"))
+        .interactable(true)
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+            );
+        });
+
+    let title = match state {
+        FileDialogState::ConfirmDelete { .. } => "ゴミ箱へ移動".to_owned(),
+        FileDialogState::Rename { .. } => "名前の変更".to_owned(),
+        FileDialogState::ChooseTransferDest { mode, .. } => {
+            format!("フォルダへ{}", mode.label())
+        }
+        FileDialogState::None => String::new(),
+    };
+
+    egui::Window::new(title)
+        .id(egui::Id::new("vix_file_dialog_window"))
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(420.0)
+        .max_width(420.0)
+        .show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            match state {
+            FileDialogState::ConfirmDelete {
+                source_path,
+                display_name,
+                error,
+            } => {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(display_name.as_str()).strong());
+                    ui.label("このファイルをゴミ箱へ移動しますか？");
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(source_path.display().to_string())
+                            .size(12.0)
+                            .color(Color32::GRAY),
+                    );
+
+                    if let Some(err) = error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err.as_str()).color(ERROR_COLOR));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("ゴミ箱へ移動 (Enter)").color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(180, 45, 45)),
+                            )
+                            .clicked()
+                            || enter_pressed
+                        {
+                            action = Some(FileDialogAction::ExecuteDelete(source_path.clone()));
+                        }
+                        if ui.button("キャンセル (Esc)").clicked() || esc_pressed {
+                            should_close = true;
+                        }
+                    });
+                });
+            }
+
+            FileDialogState::Rename {
+                source_path,
+                original_name,
+                input,
+                error,
+                focus_requested,
+            } => {
+                ui.vertical(|ui| {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("元の名前: {}", original_name)).color(Color32::GRAY),
+                    );
+                    ui.add_space(6.0);
+
+                    let resp = ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+                    if *focus_requested {
+                        resp.request_focus();
+                        *focus_requested = false;
+                    }
+
+                    if let Some(err) = error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err.as_str()).color(ERROR_COLOR));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("変更する (Enter)").clicked() || enter_pressed {
+                            action = Some(FileDialogAction::ExecuteRename {
+                                path: source_path.clone(),
+                                new_name: input.clone(),
+                            });
+                        }
+                        if ui.button("キャンセル (Esc)").clicked() || esc_pressed {
+                            should_close = true;
+                        }
+                    });
+                });
+            }
+
+            FileDialogState::ChooseTransferDest {
+                mode,
+                source_path,
+                display_name,
+                error,
+            } => {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!("対象: {}", display_name)).strong());
+                    ui.add_space(4.0);
+
+                    if ui.button("フォルダを選択…").clicked() {
+                        action = Some(FileDialogAction::PickFolderForTransfer {
+                            mode: *mode,
+                            src: source_path.clone(),
+                        });
+                    }
+
+                    if let Some(err) = error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err.as_str()).color(ERROR_COLOR));
+                    }
+
+                    let mut seen: Vec<String> = Vec::new();
+                    let mut fav_rows: Vec<PathBuf> = Vec::new();
+                    let mut rec_rows: Vec<PathBuf> = Vec::new();
+
+                    let is_self_parent = |candidate: &PathBuf| -> bool {
+                        match source_path.parent() {
+                            Some(parent) => {
+                                *mode == TransferMode::Move
+                                    && candidate
+                                        .to_string_lossy()
+                                        .eq_ignore_ascii_case(&parent.to_string_lossy())
+                            }
+                            None => false,
+                        }
+                    };
+
+                    for fav in favorites {
+                        let key = fav.to_string_lossy().to_lowercase();
+                        if seen.contains(&key) || is_self_parent(fav) {
+                            continue;
+                        }
+                        seen.push(key);
+                        fav_rows.push(fav.clone());
+                    }
+
+                    for rec in recent.iter().take(6) {
+                        let key = rec.to_string_lossy().to_lowercase();
+                        if seen.contains(&key) || is_self_parent(rec) {
+                            continue;
+                        }
+                        seen.push(key);
+                        rec_rows.push(rec.clone());
+                    }
+
+                    if !fav_rows.is_empty() || !rec_rows.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        egui::ScrollArea::vertical()
+                            .max_height(190.0)
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::top_down_justified(egui::Align::LEFT),
+                                    |ui| {
+                                        if !fav_rows.is_empty() {
+                                            ui.label(RichText::new("お気に入りフォルダ").strong());
+                                            for fav in fav_rows {
+                                                if ui
+                                                    .button(format!("★ {}", fav.display()))
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        Some(FileDialogAction::ExecuteTransfer {
+                                                            mode: *mode,
+                                                            src: source_path.clone(),
+                                                            dest_dir: fav,
+                                                        });
+                                                }
+                                            }
+                                        }
+
+                                        if !rec_rows.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.label(RichText::new("最近使ったフォルダ").strong());
+                                            for rec in rec_rows {
+                                                if ui.button(format!("{}", rec.display())).clicked()
+                                                {
+                                                    action =
+                                                        Some(FileDialogAction::ExecuteTransfer {
+                                                            mode: *mode,
+                                                            src: source_path.clone(),
+                                                            dest_dir: rec,
+                                                        });
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    if ui.button("キャンセル (Esc)").clicked() || esc_pressed {
+                        should_close = true;
+                    }
+                });
+            }
+
+            FileDialogState::None => {}
+            }
+        });
+
+    if should_close {
+        state.close();
+    }
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn default_state_is_closed() {
+        let state = FileDialogState::default();
+        assert!(!state.is_open());
+        assert!(matches!(state, FileDialogState::None));
+    }
+
+    #[test]
+    fn open_delete_populates_fields() {
+        let mut state = FileDialogState::default();
+        state.open_delete(PathBuf::from(r"C:\Users\a.txt"), "a.txt".to_owned());
+
+        assert!(state.is_open());
+        match &state {
+            FileDialogState::ConfirmDelete {
+                source_path,
+                display_name,
+                error,
+            } => {
+                assert_eq!(source_path, Path::new(r"C:\Users\a.txt"));
+                assert_eq!(display_name, "a.txt");
+                assert!(error.is_none());
+            }
+            other => panic!("unexpected state: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_rename_prefills_input_and_requests_focus() {
+        let mut state = FileDialogState::default();
+        state.open_rename(PathBuf::from("photo.png"), "photo.png".to_owned());
+
+        assert!(state.is_open());
+        match &state {
+            FileDialogState::Rename {
+                source_path,
+                original_name,
+                input,
+                error,
+                focus_requested,
+            } => {
+                assert_eq!(source_path, Path::new("photo.png"));
+                assert_eq!(original_name, "photo.png");
+                assert_eq!(input, "photo.png");
+                assert!(error.is_none());
+                assert!(*focus_requested);
+            }
+            other => panic!("unexpected state: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn open_transfer_stores_mode_and_path() {
+        let mut state = FileDialogState::default();
+        state.open_transfer(
+            TransferMode::Copy,
+            PathBuf::from(r"C:\Work\notes.txt"),
+            "notes.txt".to_owned(),
+        );
+
+        assert!(state.is_open());
+        assert_eq!(TransferMode::Move.label(), "移動");
+        assert_eq!(TransferMode::Copy.label(), "コピー");
+        match &state {
+            FileDialogState::ChooseTransferDest {
+                mode,
+                source_path,
+                display_name,
+                error,
+            } => {
+                assert_eq!(*mode, TransferMode::Copy);
+                assert_eq!(source_path, Path::new(r"C:\Work\notes.txt"));
+                assert_eq!(display_name, "notes.txt");
+                assert!(error.is_none());
+            }
+            other => panic!("unexpected state: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn set_error_targets_active_variant_and_close_resets() {
+        let mut state = FileDialogState::default();
+
+        state.set_error("ignored".to_owned());
+        assert!(matches!(state, FileDialogState::None));
+
+        state.open_delete(PathBuf::from("x"), "x".to_owned());
+        state.set_error("E1".to_owned());
+        assert!(matches!(
+            &state,
+            FileDialogState::ConfirmDelete { error: Some(e), .. } if e == "E1"
+        ));
+
+        state.open_rename(PathBuf::from("y"), "y".to_owned());
+        state.set_error("E2".to_owned());
+        assert!(matches!(
+            &state,
+            FileDialogState::Rename { error: Some(e), .. } if e == "E2"
+        ));
+
+        state.open_transfer(TransferMode::Move, PathBuf::from("z"), "z".to_owned());
+        state.set_error("E3".to_owned());
+        assert!(matches!(
+            &state,
+            FileDialogState::ChooseTransferDest { error: Some(e), .. } if e == "E3"
+        ));
+
+        state.close();
+        assert!(!state.is_open());
+        assert!(matches!(state, FileDialogState::None));
+    }
+}

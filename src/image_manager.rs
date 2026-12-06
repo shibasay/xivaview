@@ -28,12 +28,10 @@ pub struct LoadedFrame {
     pub delay_ms: u32,
 }
 
-/// A decoded entry: one or more frames plus pixel dimensions.
+/// A decoded entry: one or more frames.
 pub struct LoadedImage {
     /// Decoded frames (`len == 1` for still images).
     pub frames: Vec<LoadedFrame>,
-    /// `[width, height]` in pixels.
-    pub size: [u32; 2],
 }
 
 /// Status reported by [`ImageManager::request_or_get`].
@@ -321,15 +319,7 @@ impl ImageManager {
                             .collect(),
                     };
 
-                    let size = frames
-                        .first()
-                        .map(|f| f.texture.size())
-                        .unwrap_or([0, 0]);
-
-                    CachedFullImage::Ready(LoadedImage {
-                        frames,
-                        size: [size[0] as u32, size[1] as u32],
-                    })
+                    CachedFullImage::Ready(LoadedImage { frames })
                 }
                 Err(msg) => CachedFullImage::Failed(msg),
             };
