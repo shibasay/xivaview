@@ -2,7 +2,7 @@
 
 **XiVaView**（読み: シヴァビュー / "shiva-view"）— e**X**treme **i**mage **V**iewer, **a**ccelerated.
 
-Windows 向けの軽量・高速な純 Rust 製ネイティブ画像ブラウザ＆ビューアー（ViX 風 4 ペイン構成）です。
+Windows 向けの軽量・高速な純 Rust 製ネイティブ画像ブラウザ＆ビューアー（4 ペイン構成）です。
 WebView2 を廃した `eframe` / `egui` + Win32 API 構成のネイティブ実装です。
 
 ## 特徴（Phase 0–5 完了）
