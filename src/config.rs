@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{SortKey, SortOrder};
 
-/// Maximum number of folder paths kept in `AppConfig::recent_folders`.
-pub const RECENT_FOLDERS_LIMIT: usize = 20;
+/// Default maximum number of folder paths kept in `AppConfig::recent_folders`.
+pub const DEFAULT_RECENT_FOLDERS_LIMIT: usize = 10;
+/// Upper bound allowed for `AppConfig::recent_folders_limit`.
+pub const RECENT_FOLDERS_LIMIT_MAX: usize = 50;
 
 /// Persistent user settings for `XiVaView`.
 ///
@@ -47,6 +49,8 @@ pub struct AppConfig {
     pub favorites: Vec<PathBuf>,
     /// Most recently visited folders (newest first).
     pub recent_folders: Vec<PathBuf>,
+    /// Maximum number of folder paths kept in `recent_folders` (`0..=50`).
+    pub recent_folders_limit: usize,
     /// Pre-configured destination folder for the `Insert` quick-copy key.
     pub quick_copy_dir: Option<PathBuf>,
 }
@@ -67,6 +71,7 @@ impl Default for AppConfig {
             last_folder: None,
             favorites: Vec::new(),
             recent_folders: Vec::new(),
+            recent_folders_limit: DEFAULT_RECENT_FOLDERS_LIMIT,
             quick_copy_dir: None,
         }
     }
@@ -94,7 +99,11 @@ pub fn load_config() -> AppConfig {
     };
 
     match toml::from_str::<AppConfig>(&raw) {
-        Ok(cfg) => cfg,
+        Ok(mut cfg) => {
+            cfg.recent_folders_limit = cfg.recent_folders_limit.min(RECENT_FOLDERS_LIMIT_MAX);
+            cfg.recent_folders.truncate(cfg.recent_folders_limit);
+            cfg
+        }
         Err(err) => {
             eprintln!("XiVaView: failed to parse {:?}: {err}; using defaults", path);
             AppConfig::default()
@@ -127,11 +136,29 @@ impl AppConfig {
     ///
     /// Existing occurrences are removed first so the list never contains
     /// duplicates, then the path is inserted at index 0 and the list is capped
-    /// at [`RECENT_FOLDERS_LIMIT`] items.
+    /// at `self.recent_folders_limit` (clamped to [`RECENT_FOLDERS_LIMIT_MAX`]).
+    /// When the limit is `0`, no recent folders are kept.
     pub fn add_recent(&mut self, path: PathBuf) {
+        let limit = self.recent_folders_limit.min(RECENT_FOLDERS_LIMIT_MAX);
+        if limit == 0 {
+            self.recent_folders.clear();
+            return;
+        }
         self.recent_folders.retain(|p| p != &path);
         self.recent_folders.insert(0, path);
-        self.recent_folders.truncate(RECENT_FOLDERS_LIMIT);
+        self.recent_folders.truncate(limit);
+    }
+
+    /// Updates `recent_folders_limit` (clamped to [`RECENT_FOLDERS_LIMIT_MAX`])
+    /// and immediately truncates existing entries to the new limit.
+    pub fn set_recent_folders_limit(&mut self, limit: usize) {
+        self.recent_folders_limit = limit.min(RECENT_FOLDERS_LIMIT_MAX);
+        self.recent_folders.truncate(self.recent_folders_limit);
+    }
+
+    /// Clears all recorded entries in `recent_folders`.
+    pub fn clear_recent_folders(&mut self) {
+        self.recent_folders.clear();
     }
 
     /// Adds `path` to `favorites` or removes it if already present.
@@ -176,6 +203,7 @@ mod tests {
             last_folder: Some(PathBuf::from("C:\\Pictures")),
             favorites: vec![PathBuf::from("C:\\Pictures"), PathBuf::from("D:\\Work")],
             recent_folders: vec![PathBuf::from("C:\\Pictures")],
+            recent_folders_limit: 15,
             quick_copy_dir: Some(PathBuf::from("D:\\Selected")),
         };
 
@@ -195,27 +223,32 @@ mod tests {
         assert_eq!(parsed.last_folder, cfg.last_folder);
         assert_eq!(parsed.favorites, cfg.favorites);
         assert_eq!(parsed.recent_folders, cfg.recent_folders);
+        assert_eq!(parsed.recent_folders_limit, cfg.recent_folders_limit);
         assert_eq!(parsed.quick_copy_dir, cfg.quick_copy_dir);
     }
 
     #[test]
     fn add_recent_deduplicates_and_caps() {
         let mut cfg = AppConfig::default();
+        assert_eq!(cfg.recent_folders_limit, DEFAULT_RECENT_FOLDERS_LIMIT);
         assert!(cfg.recent_folders.is_empty());
 
-        for i in 0..25u32 {
+        for i in 0..15u32 {
             cfg.add_recent(PathBuf::from(format!("folder_{i}")));
         }
-        assert_eq!(cfg.recent_folders.len(), RECENT_FOLDERS_LIMIT);
+        assert_eq!(cfg.recent_folders.len(), DEFAULT_RECENT_FOLDERS_LIMIT);
         // The most recently added folders are at the front, oldest are dropped.
         assert_eq!(
             cfg.recent_folders,
-            (5..25u32).rev().map(|i| PathBuf::from(format!("folder_{i}"))).collect::<Vec<_>>()
+            (5..15u32)
+                .rev()
+                .map(|i| PathBuf::from(format!("folder_{i}")))
+                .collect::<Vec<_>>()
         );
 
         // Re-adding an existing entry moves it to the front without growing.
         cfg.add_recent(PathBuf::from("folder_10"));
-        assert_eq!(cfg.recent_folders.len(), RECENT_FOLDERS_LIMIT);
+        assert_eq!(cfg.recent_folders.len(), DEFAULT_RECENT_FOLDERS_LIMIT);
         assert_eq!(cfg.recent_folders[0], PathBuf::from("folder_10"));
         assert_eq!(
             cfg.recent_folders
@@ -224,6 +257,36 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn set_recent_folders_limit_truncates_and_clamps() {
+        let mut cfg = AppConfig::default();
+        for i in 0..10u32 {
+            cfg.add_recent(PathBuf::from(format!("folder_{i}")));
+        }
+        assert_eq!(cfg.recent_folders.len(), 10);
+
+        cfg.set_recent_folders_limit(4);
+        assert_eq!(cfg.recent_folders_limit, 4);
+        assert_eq!(
+            cfg.recent_folders,
+            vec![
+                PathBuf::from("folder_9"),
+                PathBuf::from("folder_8"),
+                PathBuf::from("folder_7"),
+                PathBuf::from("folder_6"),
+            ]
+        );
+
+        cfg.set_recent_folders_limit(0);
+        assert_eq!(cfg.recent_folders_limit, 0);
+        assert!(cfg.recent_folders.is_empty());
+        cfg.add_recent(PathBuf::from("folder_new"));
+        assert!(cfg.recent_folders.is_empty());
+
+        cfg.set_recent_folders_limit(999);
+        assert_eq!(cfg.recent_folders_limit, RECENT_FOLDERS_LIMIT_MAX);
     }
 
     #[test]

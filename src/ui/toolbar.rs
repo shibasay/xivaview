@@ -1,7 +1,5 @@
 //! Top toolbar for `XiVaView`.
 
-use std::path::Path;
-
 use crate::model::{SortKey, SortOrder};
 
 /// Actions produced by the toolbar UI.
@@ -37,8 +35,8 @@ pub enum ToolbarAction {
     Paste,
     /// Delete selected file (`Del` = Recycle Bin, `Shift+click` = Permanent).
     DeleteSelected { permanent: bool },
-    /// Pick/change the destination folder for the `Insert` quick-copy key.
-    ConfigureQuickCopyDir,
+    /// Open the unified settings dialog (`設定` / `Ctrl+,`).
+    OpenSettings,
 }
 
 /// File operation button enablement & clipboard summary for the toolbar.
@@ -46,7 +44,6 @@ pub struct ToolbarFileOpsState<'a> {
     pub can_operate_file: bool,
     pub can_paste: bool,
     pub clipboard_summary: Option<&'a str>,
-    pub quick_copy_dir: Option<&'a Path>,
 }
 
 /// Renders the toolbar and returns every action triggered by the user.
@@ -241,37 +238,6 @@ pub fn render_toolbar(
             actions.push(ToolbarAction::DeleteSelected { permanent });
         }
 
-        let (ins_label, ins_hint) = match file_ops.quick_copy_dir {
-            Some(dir) => {
-                let short = dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| dir.to_str().unwrap_or(""));
-                let clipped: String = if short.chars().count() > 14 {
-                    let mut s: String = short.chars().take(13).collect();
-                    s.push('…');
-                    s
-                } else {
-                    short.to_string()
-                };
-                (
-                    format!("Ins先: {}", clipped),
-                    format!(
-                        "Insert キーのコピー先フォルダ\n現在: {}\nクリックで変更",
-                        dir.display()
-                    ),
-                )
-            }
-            None => (
-                "Ins先: 未設定".to_string(),
-                "Insert キーのコピー先フォルダ（未設定）\nクリックで設定".to_string(),
-            ),
-        };
-        if ui.button(ins_label).on_hover_text(ins_hint).clicked() {
-            actions.push(ToolbarAction::ConfigureQuickCopyDir);
-        }
-
         ui.separator();
 
         // ---- View ---------------------------------------------------------
@@ -304,6 +270,14 @@ pub fn render_toolbar(
         {
             *show_right_pane = !*show_right_pane;
             actions.push(ToolbarAction::ToggleRightPane);
+        }
+
+        if ui
+            .button("設定")
+            .on_hover_text("設定を開く (Ctrl+,)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::OpenSettings);
         }
 
         if ui

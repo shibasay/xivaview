@@ -33,7 +33,7 @@ pub fn shortcut_sections() -> &'static [(&'static str, &'static [(&'static str, 
                 ("Ctrl + V / 貼り付け", "現在のフォルダへ貼り付け"),
                 ("F2", "名前の変更"),
                 ("M / C", "お気に入り・履歴フォルダ指定で移動 / コピー"),
-                ("Insert", "事前設定したフォルダ（ツールバー「Ins先」）へ画像を即時コピー"),
+                ("Insert", "事前設定したフォルダ（設定画面 / フォルダ右クリック）へ画像を即時コピー"),
                 ("Del", "ゴミ箱へ移動（確認あり）"),
                 (
                     "Shift + Del / Shift + 削除クリック",
@@ -59,7 +59,10 @@ pub fn shortcut_sections() -> &'static [(&'static str, &'static [(&'static str, 
         ),
         (
             "その他",
-            &[("F1 / ?", "この操作ガイドを表示 / 閉じる")],
+            &[
+                ("Ctrl + , / 設定", "設定画面を開く"),
+                ("F1 / ?", "この操作ガイドを表示 / 閉じる"),
+            ],
         ),
     ]
 }
@@ -195,6 +198,7 @@ mod tests {
             .collect();
         for required in [
             "F1 / ?",
+            "Ctrl + ,",
             "Enter / ダブルクリック",
             "Ctrl + V / 貼り付け",
             "Shift + Del",

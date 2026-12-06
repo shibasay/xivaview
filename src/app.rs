@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::archive::{list_archive_media, read_archive_entry_bytes};
-use crate::config::{save_config, AppConfig};
+use crate::config::{config_file_path, save_config, AppConfig};
 use crate::file_ops::{
     copy_bytes_to_dir, copy_file_to_dir, move_file_to_dir, move_to_recycle_bin,
     permanently_delete_file, pick_destination_folder, rename_file, ClipboardOp, DeleteMode,
@@ -29,6 +29,9 @@ use crate::ui::folder_tree::{
 };
 use crate::ui::help_dialog::render_help_dialog;
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
+use crate::ui::settings_dialog::{
+    render_settings_dialog, SettingsDialogAction, SettingsDialogContext, SettingsDialogState,
+};
 use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
 use crate::ui::toolbar::{render_toolbar, ToolbarAction, ToolbarFileOpsState};
 use crate::ui::viewer::{
@@ -86,6 +89,8 @@ pub struct XiVaViewApp {
     pub clipboard: Option<FileClipboard>,
     /// Whether the keyboard shortcut help overlay is currently displayed.
     pub show_help_dialog: bool,
+    /// Modal dialog state for application settings (`設定` / `Ctrl+,`).
+    pub settings_dialog: SettingsDialogState,
     /// One-shot request to focus the toolbar filter input (`Ctrl+F`).
     pub focus_filter: bool,
     /// One-shot request to scroll list/grid panes to `selected_filtered_pos`.
@@ -133,6 +138,7 @@ impl XiVaViewApp {
             file_dialog: FileDialogState::None,
             clipboard: None,
             show_help_dialog: false,
+            settings_dialog: SettingsDialogState::default(),
             focus_filter: false,
             pending_scroll_to_selection: false,
         };
@@ -810,8 +816,12 @@ impl XiVaViewApp {
         }
     }
 
+    fn any_modal_open(&self) -> bool {
+        self.file_dialog.is_open() || self.show_help_dialog || self.settings_dialog.is_open()
+    }
+
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        if self.file_dialog.is_open() || self.show_help_dialog || ctx.wants_keyboard_input() {
+        if self.any_modal_open() || ctx.wants_keyboard_input() {
             return;
         }
 
@@ -1045,6 +1055,7 @@ impl XiVaViewApp {
                     ctx.request_repaint();
                 }
                 ToolbarAction::ShowHelp => {
+                    self.settings_dialog.close();
                     self.show_help_dialog = !self.show_help_dialog;
                 }
                 ToolbarAction::CopySelected => {
@@ -1068,8 +1079,92 @@ impl XiVaViewApp {
                         self.open_delete_dialog_for_pos(pos, mode);
                     }
                 }
-                ToolbarAction::ConfigureQuickCopyDir => {
-                    self.configure_quick_copy_dir();
+                ToolbarAction::OpenSettings => {
+                    self.show_help_dialog = false;
+                    if self.settings_dialog.is_open() {
+                        self.settings_dialog.close();
+                    } else {
+                        self.settings_dialog.open(&self.config);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_settings_dialog_action(
+        &mut self,
+        action: SettingsDialogAction,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            SettingsDialogAction::Save(draft) => {
+                let sort_changed = self.config.sort_key != draft.sort_key
+                    || self.config.sort_order != draft.sort_order;
+                self.config
+                    .set_recent_folders_limit(draft.recent_folders_limit);
+                self.config.quick_copy_dir = draft
+                    .quick_copy_dir
+                    .map(|p| normalize_windows_path(&p));
+                self.config.thumb_size = draft.thumb_size.clamp(80.0, 280.0);
+                self.config.show_file_list_pane = draft.show_file_list_pane;
+                self.config.show_right_pane = draft.show_right_pane;
+                self.config.sort_key = draft.sort_key;
+                self.config.sort_order = draft.sort_order;
+                if sort_changed {
+                    self.apply_sort_preserving_selection();
+                }
+                let _ = save_config(&self.config);
+                self.settings_dialog.close();
+                self.status_message = "設定を保存しました".to_string();
+                ctx.request_repaint();
+            }
+            SettingsDialogAction::BrowseQuickCopyDir => {
+                let initial = self
+                    .settings_dialog
+                    .draft()
+                    .and_then(|d| d.quick_copy_dir.as_deref())
+                    .filter(|p| p.is_dir())
+                    .or_else(|| {
+                        self.config
+                            .quick_copy_dir
+                            .as_deref()
+                            .filter(|p| p.is_dir())
+                    })
+                    .or_else(|| self.current_location.as_ref().map(|l| l.path()));
+                if let Some(chosen) =
+                    pick_destination_folder(initial, "Insert キーのコピー先フォルダを選択")
+                {
+                    self.settings_dialog
+                        .set_quick_copy_dir(normalize_windows_path(&chosen));
+                    self.settings_dialog
+                        .set_notice("コピー先を選択しました（「保存」で確定します）");
+                }
+            }
+            SettingsDialogAction::ClearRecentFolders => {
+                self.config.clear_recent_folders();
+                let _ = save_config(&self.config);
+                let msg = "最近のフォルダ履歴をクリアしました".to_string();
+                self.settings_dialog.set_notice(msg.clone());
+                self.status_message = msg;
+                ctx.request_repaint();
+            }
+            SettingsDialogAction::ClearThumbCache => {
+                self.thumb_manager.clear_all_cache();
+                let msg = "サムネイルキャッシュをクリアしました".to_string();
+                self.settings_dialog.set_notice(msg.clone());
+                self.status_message = msg;
+                ctx.request_repaint();
+            }
+            SettingsDialogAction::RevealConfigFile => {
+                if let Some(path) = config_file_path() {
+                    if !path.exists() {
+                        let _ = save_config(&self.config);
+                    }
+                    if let Err(err) = reveal_in_explorer(&path) {
+                        let msg = format!("設定フォルダを開けませんでした: {}", err);
+                        self.settings_dialog.set_notice(msg.clone());
+                        self.status_message = msg;
+                    }
                 }
             }
         }
@@ -1195,14 +1290,18 @@ impl XiVaViewApp {
     }
 
     fn render_ui(&mut self, ctx: &egui::Context) {
-        if !self.show_help_dialog && !self.file_dialog.is_open() && !ctx.wants_keyboard_input() {
-            let toggle_help = ctx.input(|i| {
-                i.key_pressed(egui::Key::F1)
+        if !self.any_modal_open() && !ctx.wants_keyboard_input() {
+            let (toggle_help, open_settings) = ctx.input(|i| {
+                let help = i.key_pressed(egui::Key::F1)
                     || i.events
                         .iter()
-                        .any(|ev| matches!(ev, egui::Event::Text(t) if t == "?"))
+                        .any(|ev| matches!(ev, egui::Event::Text(t) if t == "?"));
+                let settings = i.modifiers.command && i.key_pressed(egui::Key::Comma);
+                (help, settings)
             });
-            if toggle_help {
+            if open_settings {
+                self.settings_dialog.open(&self.config);
+            } else if toggle_help {
                 self.show_help_dialog = true;
             }
         }
@@ -1235,6 +1334,18 @@ impl XiVaViewApp {
         }
 
         render_help_dialog(ctx, &mut self.show_help_dialog);
+
+        let config_path = config_file_path();
+        let settings_ctx = SettingsDialogContext {
+            recent_count: self.config.recent_folders.len(),
+            disk_cache_count: self.thumb_manager.disk_cache_count(),
+            config_path: config_path.as_deref(),
+        };
+        if let Some(action) =
+            render_settings_dialog(ctx, &mut self.settings_dialog, &settings_ctx)
+        {
+            self.handle_settings_dialog_action(action, ctx);
+        }
     }
 
     fn render_toolbar_panel(&mut self, ctx: &egui::Context) {
@@ -1242,12 +1353,10 @@ impl XiVaViewApp {
         let can_operate_file = self.can_operate_selected_file();
         let can_paste = self.can_paste_here();
         let clipboard_summary = self.clipboard_summary();
-        let quick_copy_dir = self.config.quick_copy_dir.clone();
         let file_ops_state = ToolbarFileOpsState {
             can_operate_file,
             can_paste,
             clipboard_summary: clipboard_summary.as_deref(),
-            quick_copy_dir: quick_copy_dir.as_deref(),
         };
 
         egui::TopBottomPanel::top("toolbar_panel").show(ctx, |ui| {
@@ -1362,6 +1471,7 @@ impl XiVaViewApp {
                     }
                 }
 
+                let input_blocked = self.any_modal_open();
                 let metadata = entry_copy
                     .as_ref()
                     .and_then(|e| self.image_manager.request_or_get_metadata(e).cloned());
@@ -1377,7 +1487,7 @@ impl XiVaViewApp {
                 let chrome = ViewerChromeOptions {
                     is_detached: false,
                     index_display: &index_display,
-                    input_blocked: self.file_dialog.is_open() || self.show_help_dialog,
+                    input_blocked,
                 };
 
                 let actions = render_viewer(
