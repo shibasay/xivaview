@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use egui::{Color32, RichText};
 
+use crate::file_ops::DeleteMode;
+
 /// Colour used for inline error messages inside dialogs.
 const ERROR_COLOR: Color32 = Color32::from_rgb(255, 110, 110);
 
@@ -33,10 +35,13 @@ pub enum FileDialogState {
     /// No dialog is visible.
     #[default]
     None,
-    /// Confirmation prompt before moving a file to the Recycle Bin.
+    /// Confirmation prompt before moving a file to the Recycle Bin or
+    /// permanently deleting it from disk.
     ConfirmDelete {
         source_path: PathBuf,
         display_name: String,
+        mode: DeleteMode,
+        permanent_confirmed: bool,
         error: Option<String>,
     },
     /// Inline rename modal.
@@ -67,11 +72,13 @@ impl FileDialogState {
         *self = Self::None;
     }
 
-    /// Opens the Recycle Bin confirmation dialog for `path`.
-    pub fn open_delete(&mut self, path: PathBuf, display_name: String) {
+    /// Opens the deletion confirmation dialog for `path`.
+    pub fn open_delete(&mut self, path: PathBuf, display_name: String, mode: DeleteMode) {
         *self = Self::ConfirmDelete {
             source_path: path,
             display_name,
+            mode,
+            permanent_confirmed: false,
             error: None,
         };
     }
@@ -111,7 +118,7 @@ impl FileDialogState {
 /// Action returned by [`render_file_dialog`] to the host application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileDialogAction {
-    ExecuteDelete(PathBuf),
+    ExecuteDelete { path: PathBuf, mode: DeleteMode },
     ExecuteRename { path: PathBuf, new_name: String },
     ExecuteTransfer { mode: TransferMode, src: PathBuf, dest_dir: PathBuf },
     PickFolderForTransfer { mode: TransferMode, src: PathBuf },
@@ -155,7 +162,14 @@ pub fn render_file_dialog(
         });
 
     let title = match state {
-        FileDialogState::ConfirmDelete { .. } => "ゴミ箱へ移動".to_owned(),
+        FileDialogState::ConfirmDelete {
+            mode: DeleteMode::RecycleBin,
+            ..
+        } => "ゴミ箱へ移動".to_owned(),
+        FileDialogState::ConfirmDelete {
+            mode: DeleteMode::Permanent,
+            ..
+        } => "【注意】完全削除（復元できません）".to_owned(),
         FileDialogState::Rename { .. } => "名前の変更".to_owned(),
         FileDialogState::ChooseTransferDest { mode, .. } => {
             format!("フォルダへ{}", mode.label())
@@ -177,17 +191,40 @@ pub fn render_file_dialog(
             FileDialogState::ConfirmDelete {
                 source_path,
                 display_name,
+                mode,
+                permanent_confirmed,
                 error,
             } => {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(display_name.as_str()).strong());
-                    ui.label("このファイルをゴミ箱へ移動しますか？");
+                    match mode {
+                        DeleteMode::RecycleBin => {
+                            ui.label("このファイルをゴミ箱へ移動しますか？");
+                        }
+                        DeleteMode::Permanent => {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "ゴミ箱を経由せず、ディスクから完全に削除します。この操作は取り消せません。",
+                                )
+                                .color(ERROR_COLOR),
+                            );
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(source_path.display().to_string())
                             .size(12.0)
                             .color(Color32::GRAY),
                     );
+
+                    if *mode == DeleteMode::Permanent {
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            permanent_confirmed,
+                            "復元できない完全削除を実行することを理解しました",
+                        );
+                    }
 
                     if let Some(err) = error {
                         ui.add_space(6.0);
@@ -196,17 +233,37 @@ pub fn render_file_dialog(
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("ゴミ箱へ移動 (Enter)").color(Color32::WHITE),
+                        match mode {
+                            DeleteMode::RecycleBin => {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("ゴミ箱へ移動 (Enter)")
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(180, 45, 45)),
+                                    )
+                                    .clicked()
+                                    || enter_pressed
+                                {
+                                    action = Some(FileDialogAction::ExecuteDelete {
+                                        path: source_path.clone(),
+                                        mode: DeleteMode::RecycleBin,
+                                    });
+                                }
+                            }
+                            DeleteMode::Permanent => {
+                                let btn = egui::Button::new(
+                                    RichText::new("完全に削除する").color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(180, 45, 45)),
-                            )
-                            .clicked()
-                            || enter_pressed
-                        {
-                            action = Some(FileDialogAction::ExecuteDelete(source_path.clone()));
+                                .fill(Color32::from_rgb(190, 28, 28));
+                                if ui.add_enabled(*permanent_confirmed, btn).clicked() {
+                                    action = Some(FileDialogAction::ExecuteDelete {
+                                        path: source_path.clone(),
+                                        mode: DeleteMode::Permanent,
+                                    });
+                                }
+                            }
                         }
                         if ui.button("キャンセル (Esc)").clicked() || esc_pressed {
                             should_close = true;
@@ -390,20 +447,45 @@ mod tests {
     }
 
     #[test]
-    fn open_delete_populates_fields() {
+    fn open_delete_populates_fields_for_both_modes() {
         let mut state = FileDialogState::default();
-        state.open_delete(PathBuf::from(r"C:\Users\a.txt"), "a.txt".to_owned());
+        state.open_delete(
+            PathBuf::from(r"C:\Users\a.txt"),
+            "a.txt".to_owned(),
+            DeleteMode::RecycleBin,
+        );
 
         assert!(state.is_open());
         match &state {
             FileDialogState::ConfirmDelete {
                 source_path,
                 display_name,
+                mode,
+                permanent_confirmed,
                 error,
             } => {
                 assert_eq!(source_path, Path::new(r"C:\Users\a.txt"));
                 assert_eq!(display_name, "a.txt");
+                assert_eq!(*mode, DeleteMode::RecycleBin);
+                assert!(!*permanent_confirmed);
                 assert!(error.is_none());
+            }
+            other => panic!("unexpected state: {:?}", other),
+        }
+
+        state.open_delete(
+            PathBuf::from(r"C:\Users\b.txt"),
+            "b.txt".to_owned(),
+            DeleteMode::Permanent,
+        );
+        match &state {
+            FileDialogState::ConfirmDelete {
+                mode,
+                permanent_confirmed,
+                ..
+            } => {
+                assert_eq!(*mode, DeleteMode::Permanent);
+                assert!(!*permanent_confirmed);
             }
             other => panic!("unexpected state: {:?}", other),
         }
@@ -468,7 +550,11 @@ mod tests {
         state.set_error("ignored".to_owned());
         assert!(matches!(state, FileDialogState::None));
 
-        state.open_delete(PathBuf::from("x"), "x".to_owned());
+        state.open_delete(
+            PathBuf::from("x"),
+            "x".to_owned(),
+            DeleteMode::RecycleBin,
+        );
         state.set_error("E1".to_owned());
         assert!(matches!(
             &state,

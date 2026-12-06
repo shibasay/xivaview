@@ -131,8 +131,8 @@ pub enum ViewerAction {
     Next,
     /// Open the current image in a dedicated detached window.
     PopOutDetached,
-    /// Request deletion (to Recycle Bin) of the current image.
-    DeleteCurrent,
+    /// Request deletion (`RecycleBin` by default, `Permanent` on `Shift`) of the current image.
+    DeleteCurrent { permanent: bool },
 }
 
 /// Presentation options for the viewer chrome.
@@ -413,9 +413,13 @@ pub fn render_viewer(
                                 egui::RichText::new("削除 (Del)")
                                     .color(Color32::from_rgb(255, 140, 140)),
                             )
+                            .on_hover_text(
+                                "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
+                            )
                             .clicked()
                     {
-                        actions.push(ViewerAction::DeleteCurrent);
+                        let permanent = ctx.input(|i| i.modifiers.shift);
+                        actions.push(ViewerAction::DeleteCurrent { permanent });
                     }
 
                     if !chrome.is_detached && ui.button("別ウィンドウで開く").clicked() {
@@ -463,6 +467,7 @@ pub fn render_viewer(
             exif_k,
             f11_k,
             del_k,
+            shift_held,
             hover_pos,
         ) = ctx.input(|i| {
             (
@@ -477,6 +482,7 @@ pub fn render_viewer(
                 i.key_pressed(egui::Key::I),
                 i.key_pressed(egui::Key::F11),
                 i.key_pressed(egui::Key::Delete),
+                i.modifiers.shift,
                 i.pointer.hover_pos(),
             )
         });
@@ -517,7 +523,9 @@ pub fn render_viewer(
             toggle_fullscreen = true;
         }
         if del_k && !chrome.is_detached && entry.is_some_and(|e| e.source.as_file_path().is_some()) {
-            actions.push(ViewerAction::DeleteCurrent);
+            actions.push(ViewerAction::DeleteCurrent {
+                permanent: shift_held,
+            });
         }
     }
 

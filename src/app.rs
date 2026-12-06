@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::archive::list_archive_media;
 use crate::config::{save_config, AppConfig};
 use crate::file_ops::{
-    copy_file_to_dir, move_file_to_dir, move_to_recycle_bin, pick_destination_folder, rename_file,
+    copy_file_to_dir, move_file_to_dir, move_to_recycle_bin, permanently_delete_file,
+    pick_destination_folder, rename_file, ClipboardOp, DeleteMode, FileClipboard,
 };
 use crate::fs_win::{
     get_logical_drives, list_folder_media, open_with_default_app, reveal_in_explorer,
@@ -23,7 +24,7 @@ use crate::ui::file_dialogs::{
 use crate::ui::folder_tree::{location_for_path, render_folder_tree, FolderTreeAction, FolderTreeState};
 use crate::ui::preview_pane::{render_preview_pane, PreviewAction};
 use crate::ui::thumb_grid::{calc_columns, render_thumb_grid, GridAction};
-use crate::ui::toolbar::{render_toolbar, ToolbarAction};
+use crate::ui::toolbar::{render_toolbar, ToolbarAction, ToolbarFileOpsState};
 use crate::ui::viewer::{
     render_viewer, ViewerAction, ViewerChromeOptions, ViewerState,
 };
@@ -75,6 +76,8 @@ pub struct ViXApp {
     pub detached_viewer_state: ViewerState,
     /// Modal dialog state for delete / rename / move / copy operations.
     pub file_dialog: FileDialogState,
+    /// Explorer-style in-app clipboard for Copy / Cut -> Paste.
+    pub clipboard: Option<FileClipboard>,
 }
 
 impl ViXApp {
@@ -116,6 +119,7 @@ impl ViXApp {
             main_viewer_state: ViewerState::default(),
             detached_viewer_state: ViewerState::default(),
             file_dialog: FileDialogState::None,
+            clipboard: None,
         };
 
         if let Some(location) = initial_location {
@@ -278,14 +282,112 @@ impl ViXApp {
         }
     }
 
-    fn open_delete_dialog_for_pos(&mut self, pos: usize) {
+    fn open_delete_dialog_for_pos(&mut self, pos: usize, mode: DeleteMode) {
         let Some(entry) = self.entry_at(pos).cloned() else {
             return;
         };
         match entry.source.as_file_path() {
-            Some(path) => self.file_dialog.open_delete(path.to_path_buf(), entry.name),
+            Some(path) => self
+                .file_dialog
+                .open_delete(path.to_path_buf(), entry.name, mode),
             None => self.status_message = "書庫内のファイルは削除できません".to_string(),
         }
+    }
+
+    fn copy_to_clipboard_at(&mut self, pos: usize, op: ClipboardOp) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        let Some(path) = entry.source.as_file_path() else {
+            self.status_message = "書庫内のファイルはコピー・移動できません".to_string();
+            return;
+        };
+
+        self.clipboard = Some(FileClipboard {
+            op,
+            path: path.to_path_buf(),
+            display_name: entry.name.clone(),
+        });
+
+        self.status_message = match op {
+            ClipboardOp::Copy => format!(
+                "コピーしました（移動先で Ctrl+V / 貼り付け）: {}",
+                entry.name
+            ),
+            ClipboardOp::Cut => format!(
+                "移動準備(切り取り): {}（移動先で Ctrl+V / 貼り付け / Esc で解除）",
+                entry.name
+            ),
+        };
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(BrowseLocation::Folder(dest_dir)) = self.current_location.clone() else {
+            self.status_message = "書庫内へは貼り付けできません".to_string();
+            return;
+        };
+
+        let Some(clip) = self.clipboard.clone() else {
+            self.status_message = "貼り付ける項目がありません".to_string();
+            return;
+        };
+
+        if !clip.path.exists() {
+            self.clipboard = None;
+            self.status_message = format!("貼り付け元が見つかりません: {}", clip.display_name);
+            return;
+        }
+
+        match clip.op {
+            ClipboardOp::Copy => match copy_file_to_dir(&clip.path, &dest_dir) {
+                Ok(dst) => {
+                    self.tree_state.invalidate_dir(&dest_dir);
+                    self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
+                    let name = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&clip.display_name);
+                    self.status_message = format!("貼り付け(コピー)しました: {}", name);
+                }
+                Err(err) => self.status_message = err,
+            },
+            ClipboardOp::Cut => match move_file_to_dir(&clip.path, &dest_dir) {
+                Ok(dst) => {
+                    if let Some(src_parent) = clip.path.parent() {
+                        self.tree_state.invalidate_dir(src_parent);
+                    }
+                    self.tree_state.invalidate_dir(&dest_dir);
+                    self.clipboard = None;
+                    self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
+                    let name = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&clip.display_name);
+                    self.status_message = format!("貼り付け(移動)しました: {}", name);
+                }
+                Err(err) => self.status_message = err,
+            },
+        }
+    }
+
+    fn can_operate_selected_file(&self) -> bool {
+        self.selected_entry()
+            .and_then(|e| e.source.as_file_path())
+            .is_some()
+    }
+
+    fn can_paste_here(&self) -> bool {
+        self.clipboard.is_some() && matches!(self.current_location, Some(BrowseLocation::Folder(_)))
+    }
+
+    fn clipboard_summary(&self) -> Option<String> {
+        self.clipboard.as_ref().map(|c| {
+            let prefix = match c.op {
+                ClipboardOp::Copy => "コピー",
+                ClipboardOp::Cut => "移動(切取)",
+            };
+            format!("{}: {}", prefix, c.display_name)
+        })
     }
 
     fn open_rename_dialog_for_pos(&mut self, pos: usize) {
@@ -347,17 +449,31 @@ impl ViXApp {
 
     fn handle_file_dialog_action(&mut self, action: FileDialogAction, ctx: &egui::Context) {
         match action {
-            FileDialogAction::ExecuteDelete(path) => {
+            FileDialogAction::ExecuteDelete { path, mode } => {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_string();
-                match move_to_recycle_bin(&path) {
+                let res = match mode {
+                    DeleteMode::RecycleBin => move_to_recycle_bin(&path),
+                    DeleteMode::Permanent => permanently_delete_file(&path),
+                };
+                match res {
                     Ok(()) => {
                         self.file_dialog.close();
+                        if self
+                            .clipboard
+                            .as_ref()
+                            .is_some_and(|c| c.path.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()))
+                        {
+                            self.clipboard = None;
+                        }
                         self.reload_after_file_op(None, self.selected_filtered_pos);
-                        self.status_message = format!("ゴミ箱へ移動しました: {}", name);
+                        self.status_message = match mode {
+                            DeleteMode::RecycleBin => format!("ゴミ箱へ移動しました: {}", name),
+                            DeleteMode::Permanent => format!("完全に削除しました: {}", name),
+                        };
                     }
                     Err(err) => self.file_dialog.set_error(err),
                 }
@@ -580,25 +696,45 @@ impl ViXApp {
             return;
         }
 
-        let (ctrl, alt, left, right, up, down, esc, f5, enter, backspace, del, f2, key_m, key_c) =
-            ctx.input(|input| {
-                (
-                    input.modifiers.ctrl,
-                    input.modifiers.alt,
-                    input.key_pressed(egui::Key::ArrowLeft),
-                    input.key_pressed(egui::Key::ArrowRight),
-                    input.key_pressed(egui::Key::ArrowUp),
-                    input.key_pressed(egui::Key::ArrowDown),
-                    input.key_pressed(egui::Key::Escape),
-                    input.key_pressed(egui::Key::F5),
-                    input.key_pressed(egui::Key::Enter),
-                    input.key_pressed(egui::Key::Backspace),
-                    input.key_pressed(egui::Key::Delete),
-                    input.key_pressed(egui::Key::F2),
-                    input.key_pressed(egui::Key::M),
-                    input.key_pressed(egui::Key::C),
-                )
-            });
+        let (
+            ctrl,
+            alt,
+            shift,
+            left,
+            right,
+            up,
+            down,
+            esc,
+            f5,
+            enter,
+            backspace,
+            del,
+            f2,
+            key_m,
+            key_c,
+            key_x,
+            key_v,
+        ) = ctx.input(|input| {
+            (
+                input.modifiers.ctrl,
+                input.modifiers.alt,
+                input.modifiers.shift,
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::Escape),
+                input.key_pressed(egui::Key::F5),
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Backspace),
+                input.key_pressed(egui::Key::Delete),
+                input.key_pressed(egui::Key::F2),
+                input.key_pressed(egui::Key::M),
+                input.key_pressed(egui::Key::C),
+                input.key_pressed(egui::Key::X),
+                input.key_pressed(egui::Key::V),
+            )
+        });
 
         if left && alt {
             self.go_back();
@@ -610,6 +746,11 @@ impl ViXApp {
         }
         if esc && self.in_window_viewer {
             self.in_window_viewer = false;
+            return;
+        }
+        if esc && !self.in_window_viewer && self.clipboard.is_some() {
+            self.clipboard = None;
+            self.status_message = "コピー/切り取りを解除しました".to_string();
             return;
         }
         if f5 {
@@ -647,10 +788,30 @@ impl ViXApp {
         if backspace {
             self.go_up();
         }
+        if ctrl && !alt {
+            if key_c {
+                if let Some(pos) = self.selected_filtered_pos {
+                    self.copy_to_clipboard_at(pos, ClipboardOp::Copy);
+                }
+            }
+            if key_x {
+                if let Some(pos) = self.selected_filtered_pos {
+                    self.copy_to_clipboard_at(pos, ClipboardOp::Cut);
+                }
+            }
+            if key_v {
+                self.paste_clipboard();
+            }
+        }
         if !ctrl && !alt {
             if del {
                 if let Some(pos) = self.selected_filtered_pos {
-                    self.open_delete_dialog_for_pos(pos);
+                    let mode = if shift {
+                        DeleteMode::Permanent
+                    } else {
+                        DeleteMode::RecycleBin
+                    };
+                    self.open_delete_dialog_for_pos(pos, mode);
                 }
             }
             if f2 {
@@ -717,6 +878,27 @@ impl ViXApp {
                 ToolbarAction::ToggleRightPane => {
                     ctx.request_repaint();
                 }
+                ToolbarAction::CopySelected => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.copy_to_clipboard_at(pos, ClipboardOp::Copy);
+                    }
+                }
+                ToolbarAction::CutSelected => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.copy_to_clipboard_at(pos, ClipboardOp::Cut);
+                    }
+                }
+                ToolbarAction::Paste => self.paste_clipboard(),
+                ToolbarAction::DeleteSelected { permanent } => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        let mode = if permanent {
+                            DeleteMode::Permanent
+                        } else {
+                            DeleteMode::RecycleBin
+                        };
+                        self.open_delete_dialog_for_pos(pos, mode);
+                    }
+                }
             }
         }
     }
@@ -757,7 +939,13 @@ impl ViXApp {
                 GridAction::Rename(pos) => self.open_rename_dialog_for_pos(pos),
                 GridAction::Move(pos) => self.open_transfer_dialog_for_pos(TransferMode::Move, pos),
                 GridAction::Copy(pos) => self.open_transfer_dialog_for_pos(TransferMode::Copy, pos),
-                GridAction::Delete(pos) => self.open_delete_dialog_for_pos(pos),
+                GridAction::Delete(pos) => self.open_delete_dialog_for_pos(pos, DeleteMode::RecycleBin),
+                GridAction::CopyClipboard(pos) => self.copy_to_clipboard_at(pos, ClipboardOp::Copy),
+                GridAction::CutClipboard(pos) => self.copy_to_clipboard_at(pos, ClipboardOp::Cut),
+                GridAction::PasteHere => self.paste_clipboard(),
+                GridAction::PermanentDelete(pos) => {
+                    self.open_delete_dialog_for_pos(pos, DeleteMode::Permanent)
+                }
             }
         }
         ctx.request_repaint();
@@ -806,7 +994,23 @@ impl ViXApp {
                 }
                 PreviewAction::Delete => {
                     if let Some(pos) = self.selected_filtered_pos {
-                        self.open_delete_dialog_for_pos(pos);
+                        self.open_delete_dialog_for_pos(pos, DeleteMode::RecycleBin);
+                    }
+                }
+                PreviewAction::CopyClipboard => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.copy_to_clipboard_at(pos, ClipboardOp::Copy);
+                    }
+                }
+                PreviewAction::CutClipboard => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.copy_to_clipboard_at(pos, ClipboardOp::Cut);
+                    }
+                }
+                PreviewAction::Paste => self.paste_clipboard(),
+                PreviewAction::PermanentDelete => {
+                    if let Some(pos) = self.selected_filtered_pos {
+                        self.open_delete_dialog_for_pos(pos, DeleteMode::Permanent);
                     }
                 }
             }
@@ -845,6 +1049,14 @@ impl ViXApp {
 
     fn render_toolbar_panel(&mut self, ctx: &egui::Context) {
         let (can_back, can_forward, can_up, is_favorite) = self.toolbar_flags();
+        let can_operate_file = self.can_operate_selected_file();
+        let can_paste = self.can_paste_here();
+        let clipboard_summary = self.clipboard_summary();
+        let file_ops_state = ToolbarFileOpsState {
+            can_operate_file,
+            can_paste,
+            clipboard_summary: clipboard_summary.as_deref(),
+        };
 
         egui::TopBottomPanel::top("toolbar_panel").show(ctx, |ui| {
             let actions = render_toolbar(
@@ -859,6 +1071,7 @@ impl ViXApp {
                 &mut self.filter_query,
                 &mut self.config.thumb_size,
                 &mut self.config.show_right_pane,
+                &file_ops_state,
             );
             self.handle_toolbar_actions(actions, ctx);
         });
@@ -904,6 +1117,15 @@ impl ViXApp {
 
                 ui.separator();
                 ui.label(&self.status_message);
+
+                if let Some(summary) = self.clipboard_summary() {
+                    ui.separator();
+                    ui.colored_label(egui::Color32::from_rgb(130, 195, 255), summary);
+                    if ui.small_button("解除").clicked() {
+                        self.clipboard = None;
+                        self.status_message = "コピー/切り取りを解除しました".to_string();
+                    }
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -994,9 +1216,14 @@ impl ViXApp {
                             self.open_detached(selected_pos);
                             self.in_window_viewer = false;
                         }
-                        ViewerAction::DeleteCurrent => {
+                        ViewerAction::DeleteCurrent { permanent } => {
                             if let Some(pos) = self.selected_filtered_pos {
-                                self.open_delete_dialog_for_pos(pos);
+                                let mode = if permanent {
+                                    DeleteMode::Permanent
+                                } else {
+                                    DeleteMode::RecycleBin
+                                };
+                                self.open_delete_dialog_for_pos(pos, mode);
                             }
                         }
                     }
@@ -1030,6 +1257,7 @@ impl ViXApp {
                 .resizable(true)
                 .width_range(200.0..=550.0)
                 .show(ctx, |ui| {
+                    let can_paste = self.can_paste_here();
                     let actions = {
                         let preview_tex = selected_entry.as_ref().and_then(|e| {
                             self.image_manager
@@ -1041,6 +1269,7 @@ impl ViXApp {
                             selected_entry.as_ref(),
                             preview_tex,
                             metadata.as_ref(),
+                            can_paste,
                         )
                     };
                     self.handle_preview_actions(actions, ctx);
@@ -1055,6 +1284,12 @@ impl ViXApp {
                 GRID_SPACING,
             );
 
+            let can_paste = self.can_paste_here();
+            let cut_path = self
+                .clipboard
+                .as_ref()
+                .filter(|c| c.op == ClipboardOp::Cut)
+                .map(|c| c.path.as_path());
             let actions = render_thumb_grid(
                 ui,
                 &self.entries,
@@ -1062,6 +1297,8 @@ impl ViXApp {
                 self.selected_filtered_pos,
                 self.config.thumb_size,
                 &mut self.thumb_manager,
+                can_paste,
+                cut_path,
             );
             self.handle_grid_actions(actions, ctx);
         });
@@ -1146,7 +1383,7 @@ impl ViXApp {
                                 ViewerAction::Prev => self.detached_goto_prev(),
                                 ViewerAction::Next => self.detached_goto_next(),
                                 ViewerAction::PopOutDetached => {}
-                                ViewerAction::DeleteCurrent => {}
+                                ViewerAction::DeleteCurrent { .. } => {}
                             }
                         }
                     });

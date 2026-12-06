@@ -32,6 +32,14 @@ pub enum PreviewAction {
     Copy,
     /// Move the current file to the Recycle Bin.
     Delete,
+    /// Copy the current file to the in-app clipboard (`Ctrl+C`).
+    CopyClipboard,
+    /// Cut (prepare move) the current file to the in-app clipboard (`Ctrl+X`).
+    CutClipboard,
+    /// Paste clipboard file into current folder (`Ctrl+V`).
+    Paste,
+    /// Permanently delete the current file (`Shift+Del`).
+    PermanentDelete,
 }
 
 /// Renders the preview pane for `entry` and returns every action triggered by
@@ -41,6 +49,7 @@ pub fn render_preview_pane(
     entry: Option<&MediaEntry>,
     preview_texture: Option<&egui::TextureHandle>,
     metadata: Option<&ImageMetadata>,
+    can_paste: bool,
 ) -> Vec<PreviewAction> {
     let mut actions: Vec<PreviewAction> = Vec::new();
 
@@ -53,7 +62,7 @@ pub fn render_preview_pane(
 
     render_preview_card(ui, entry, preview_texture);
     ui.add_space(6.0);
-    render_action_buttons(ui, entry, &mut actions);
+    render_action_buttons(ui, entry, can_paste, &mut actions);
 
     ui.add_space(6.0);
     ui.separator();
@@ -112,6 +121,7 @@ fn render_preview_card(
 fn render_action_buttons(
     ui: &mut egui::Ui,
     entry: &MediaEntry,
+    can_paste: bool,
     actions: &mut Vec<PreviewAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -144,23 +154,53 @@ fn render_action_buttons(
     if entry.source.as_file_path().is_some() {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("リネーム (F2)").clicked() {
-                actions.push(PreviewAction::Rename);
+            if ui
+                .button("コピー")
+                .on_hover_text("コピー (Ctrl+C)")
+                .clicked()
+            {
+                actions.push(PreviewAction::CopyClipboard);
             }
-            if ui.button("移動 (M)").clicked() {
-                actions.push(PreviewAction::Move);
+            if ui
+                .button("移動(切取)")
+                .on_hover_text("移動準備 / 切り取り (Ctrl+X)")
+                .clicked()
+            {
+                actions.push(PreviewAction::CutClipboard);
             }
-            if ui.button("コピー (C)").clicked() {
-                actions.push(PreviewAction::Copy);
+            if ui
+                .add_enabled(can_paste, egui::Button::new("貼り付け"))
+                .on_hover_text("ここへ貼り付け (Ctrl+V)")
+                .clicked()
+            {
+                actions.push(PreviewAction::Paste);
             }
             if ui
                 .button(
-                    egui::RichText::new("ゴミ箱 (Del)")
+                    egui::RichText::new("削除")
                         .color(egui::Color32::from_rgb(255, 130, 130)),
                 )
+                .on_hover_text("ゴミ箱へ移動 (Del) / Shift+クリックで完全削除")
                 .clicked()
             {
-                actions.push(PreviewAction::Delete);
+                if ui.input(|i| i.modifiers.shift) {
+                    actions.push(PreviewAction::PermanentDelete);
+                } else {
+                    actions.push(PreviewAction::Delete);
+                }
+            }
+        });
+
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("名前変更 (F2)").clicked() {
+                actions.push(PreviewAction::Rename);
+            }
+            if ui.button("フォルダへ移動 (M)").clicked() {
+                actions.push(PreviewAction::Move);
+            }
+            if ui.button("フォルダへコピー (C)").clicked() {
+                actions.push(PreviewAction::Copy);
             }
         });
     }

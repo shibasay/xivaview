@@ -23,6 +23,21 @@ pub enum ToolbarAction {
     FilterChanged,
     /// The user toggled the visibility of the right pane.
     ToggleRightPane,
+    /// Copy selected file to internal clipboard (`Ctrl+C`).
+    CopySelected,
+    /// Cut (prepare move) selected file to internal clipboard (`Ctrl+X`).
+    CutSelected,
+    /// Paste clipboard file into current folder (`Ctrl+V`).
+    Paste,
+    /// Delete selected file (`Del` = Recycle Bin, `Shift+click` = Permanent).
+    DeleteSelected { permanent: bool },
+}
+
+/// File operation button enablement & clipboard summary for the toolbar.
+pub struct ToolbarFileOpsState<'a> {
+    pub can_operate_file: bool,
+    pub can_paste: bool,
+    pub clipboard_summary: Option<&'a str>,
 }
 
 /// Renders the toolbar and returns every action triggered by the user.
@@ -39,6 +54,7 @@ pub fn render_toolbar(
     filter_query: &mut String,
     thumb_size: &mut f32,
     show_right_pane: &mut bool,
+    file_ops: &ToolbarFileOpsState<'_>,
 ) -> Vec<ToolbarAction> {
     let mut actions: Vec<ToolbarAction> = Vec::new();
 
@@ -160,6 +176,56 @@ pub fn render_toolbar(
         {
             filter_query.clear();
             actions.push(ToolbarAction::FilterChanged);
+        }
+
+        ui.separator();
+
+        // ---- Explorer-style File Operations --------------------------------
+        if ui
+            .add_enabled(file_ops.can_operate_file, egui::Button::new("コピー"))
+            .on_hover_text("選択ファイルをコピー (Ctrl+C)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::CopySelected);
+        }
+        if ui
+            .add_enabled(file_ops.can_operate_file, egui::Button::new("移動(切取)"))
+            .on_hover_text("選択ファイルを切り取り/移動準備 (Ctrl+X)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::CutSelected);
+        }
+
+        let paste_btn = if file_ops.can_paste {
+            egui::Button::new(egui::RichText::new("貼り付け").color(egui::Color32::WHITE))
+                .fill(egui::Color32::from_rgb(0, 100, 180))
+        } else {
+            egui::Button::new("貼り付け")
+        };
+        let paste_hint = match file_ops.clipboard_summary {
+            Some(summary) => format!("ここへ貼り付け (Ctrl+V)\n対象: {}", summary),
+            None => "ここへ貼り付け (Ctrl+V)".to_string(),
+        };
+        if ui
+            .add_enabled(file_ops.can_paste, paste_btn)
+            .on_hover_text(paste_hint)
+            .clicked()
+        {
+            actions.push(ToolbarAction::Paste);
+        }
+
+        let delete_btn = egui::Button::new(
+            egui::RichText::new("削除").color(egui::Color32::from_rgb(255, 130, 130)),
+        );
+        if ui
+            .add_enabled(file_ops.can_operate_file, delete_btn)
+            .on_hover_text(
+                "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
+            )
+            .clicked()
+        {
+            let permanent = ui.input(|i| i.modifiers.shift);
+            actions.push(ToolbarAction::DeleteSelected { permanent });
         }
 
         ui.separator();

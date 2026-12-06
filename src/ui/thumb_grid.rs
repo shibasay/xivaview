@@ -1,5 +1,7 @@
 //! Virtualized thumbnail grid for `ViXmodoki`.
 
+use std::path::Path;
+
 use crate::model::{format_file_size, MediaEntry, MediaKind};
 use crate::thumb_manager::{ThumbManager, ThumbStatus};
 
@@ -39,6 +41,14 @@ pub enum GridAction {
     Copy(usize),
     /// Move the file at `filtered_pos` to the Recycle Bin.
     Delete(usize),
+    /// Copy the file at `filtered_pos` to the in-app clipboard (`Ctrl+C`).
+    CopyClipboard(usize),
+    /// Cut (prepare move) the file at `filtered_pos` to the in-app clipboard (`Ctrl+X`).
+    CutClipboard(usize),
+    /// Paste the in-app clipboard entry into the current folder (`Ctrl+V`).
+    PasteHere,
+    /// Permanently delete the file at `filtered_pos` (`Shift+Del`).
+    PermanentDelete(usize),
 }
 
 /// Number of whole columns that fit in `available_width`.
@@ -67,6 +77,8 @@ pub fn render_thumb_grid(
     selected_filtered_pos: Option<usize>,
     thumb_size: f32,
     thumb_manager: &mut ThumbManager,
+    can_paste: bool,
+    cut_path: Option<&Path>,
 ) -> Vec<GridAction> {
     let mut actions: Vec<GridAction> = Vec::new();
 
@@ -111,6 +123,8 @@ pub fn render_thumb_grid(
                             thumb_size,
                             selected_filtered_pos,
                             thumb_manager,
+                            can_paste,
+                            cut_path,
                         );
 
                         ui.add_space(SPACING);
@@ -142,14 +156,28 @@ fn render_card(
     thumb_size: f32,
     selected_filtered_pos: Option<usize>,
     thumb_manager: &mut ThumbManager,
+    can_paste: bool,
+    cut_path: Option<&Path>,
 ) {
     let card_size = egui::vec2(thumb_size, thumb_size + 24.0);
     let response = ui.allocate_response(card_size, egui::Sense::click());
     let rect = response.rect;
 
     let is_selected = selected_filtered_pos == Some(filtered_pos);
-    let border_color = if is_selected { ACCENT } else { CARD_BORDER };
-    let border_width = if is_selected { 2.0 } else { 1.0 };
+    let is_cut = cut_path.is_some_and(|cut| {
+        entry
+            .source
+            .as_file_path()
+            .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&cut.to_string_lossy()))
+    });
+    let border_color = if is_cut {
+        egui::Color32::from_rgb(235, 175, 65)
+    } else if is_selected {
+        ACCENT
+    } else {
+        CARD_BORDER
+    };
+    let border_width = if is_selected || is_cut { 2.0 } else { 1.0 };
 
     let thumb_height = (thumb_size * 0.78).clamp(40.0, thumb_size.max(40.0));
     let thumb_rect = egui::Rect::from_min_max(
@@ -188,6 +216,9 @@ fn render_card(
             if entry.kind == MediaKind::Video {
                 draw_video_pill(painter, thumb_rect);
             }
+            if is_cut {
+                draw_cut_pill(painter, thumb_rect);
+            }
         } else {
             let placeholder_text = if entry.kind == MediaKind::Archive {
                 if entry.extension.is_empty() {
@@ -219,6 +250,9 @@ fn render_card(
                 egui::FontId::proportional(13.0),
                 badge_color,
             );
+            if is_cut {
+                draw_cut_pill(painter, thumb_rect);
+            }
         }
 
         let max_chars = ((thumb_size / 8.0).floor() as usize).max(10);
@@ -269,6 +303,22 @@ fn render_card(
                 ui.close_menu();
             }
             ui.separator();
+            if ui.button("コピー (Ctrl+C)").clicked() {
+                actions.push(GridAction::CopyClipboard(filtered_pos));
+                ui.close_menu();
+            }
+            if ui.button("移動 / 切り取り (Ctrl+X)").clicked() {
+                actions.push(GridAction::CutClipboard(filtered_pos));
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(can_paste, egui::Button::new("ここへ貼り付け (Ctrl+V)"))
+                .clicked()
+            {
+                actions.push(GridAction::PasteHere);
+                ui.close_menu();
+            }
+            ui.separator();
             if ui.button("名前の変更 (F2)").clicked() {
                 actions.push(GridAction::Rename(filtered_pos));
                 ui.close_menu();
@@ -281,14 +331,25 @@ fn render_card(
                 actions.push(GridAction::Copy(filtered_pos));
                 ui.close_menu();
             }
+            ui.separator();
             if ui
                 .button(
-                    egui::RichText::new("ゴミ箱へ移動 (Del)")
+                    egui::RichText::new("削除 (ゴミ箱へ) (Del)")
                         .color(egui::Color32::from_rgb(255, 130, 130)),
                 )
                 .clicked()
             {
                 actions.push(GridAction::Delete(filtered_pos));
+                ui.close_menu();
+            }
+            if ui
+                .button(
+                    egui::RichText::new("完全削除 (復元不可)… (Shift+Del)")
+                        .color(egui::Color32::from_rgb(255, 90, 90)),
+                )
+                .clicked()
+            {
+                actions.push(GridAction::PermanentDelete(filtered_pos));
                 ui.close_menu();
             }
         }
@@ -313,6 +374,26 @@ fn draw_video_pill(painter: &egui::Painter, thumb_rect: egui::Rect) {
         pill_rect.center(),
         egui::Align2::CENTER_CENTER,
         "VIDEO",
+        egui::FontId::proportional(10.0),
+        egui::Color32::WHITE,
+    );
+}
+
+fn draw_cut_pill(painter: &egui::Painter, thumb_rect: egui::Rect) {
+    let pill_size = egui::vec2(34.0, 18.0);
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(thumb_rect.min.x + 4.0, thumb_rect.min.y + 4.0),
+        pill_size,
+    );
+    painter.rect_filled(
+        pill_rect,
+        egui::CornerRadius::same(4),
+        egui::Color32::from_rgba_unmultiplied(190, 125, 20, 225),
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "切取",
         egui::FontId::proportional(10.0),
         egui::Color32::WHITE,
     );

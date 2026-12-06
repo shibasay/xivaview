@@ -3,6 +3,30 @@
 
 use std::path::{Path, PathBuf};
 
+/// Deletion strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// Default safe delete: moves to the Windows Recycle Bin.
+    RecycleBin,
+    /// Special irreversible delete: removes directly from disk.
+    Permanent,
+}
+
+/// Explorer-style clipboard operation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardOp {
+    Copy,
+    Cut,
+}
+
+/// In-app file clipboard entry for Copy / Cut -> Paste workflows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileClipboard {
+    pub op: ClipboardOp,
+    pub path: PathBuf,
+    pub display_name: String,
+}
+
 /// Characters forbidden in Windows file names.
 const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
 
@@ -115,6 +139,19 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 
     trash::delete(path).map_err(|e| format!("ゴミ箱への移動に失敗しました: {}", e))
+}
+
+/// Permanently deletes a single file from disk without sending it to the
+/// Recycle Bin. Directories are rejected as a safety guard.
+pub fn permanently_delete_file(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("ファイルが見つかりません: {}", path.display()));
+    }
+    if !path.is_file() {
+        return Err(format!("完全削除はファイルのみ対象です: {}", path.display()));
+    }
+
+    std::fs::remove_file(path).map_err(|e| format!("完全削除に失敗しました: {}", e))
 }
 
 /// Renames `path` in-place to `new_name` within the same parent folder.
@@ -415,5 +452,24 @@ mod tests {
         assert_eq!(dst2.file_name().unwrap(), "source (1).txt");
         assert!(dst2.exists());
         assert!(!src2.exists());
+    }
+
+    #[test]
+    fn permanently_delete_file_removes_file_and_guards_dirs_and_missing() {
+        let g = TempDirGuard::new("perm_delete");
+        let dir = g.root();
+
+        let file = dir.join("bye.txt");
+        fs::write(&file, b"bye").unwrap();
+        permanently_delete_file(&file).expect("完全削除に失敗しました");
+        assert!(!file.exists());
+
+        let subdir = dir.join("sub");
+        fs::create_dir(&subdir).unwrap();
+        assert!(permanently_delete_file(&subdir).is_err());
+        assert!(subdir.exists());
+
+        let missing = dir.join("none.txt");
+        assert!(permanently_delete_file(&missing).is_err());
     }
 }
