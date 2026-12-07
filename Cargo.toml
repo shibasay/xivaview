@@ -40,5 +40,5 @@ windows = { version = "0.61", features = [
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 8
 strip = true

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, Context, Id, Order, RichText, ScrollArea};
 
-use crate::config::{AppConfig, RECENT_FOLDERS_LIMIT_MAX};
+use crate::config::{
+    AppConfig, FILE_LIST_FONT_SIZE_MAX, FILE_LIST_FONT_SIZE_MIN, RECENT_FOLDERS_LIMIT_MAX,
+};
 use crate::model::{SortKey, SortOrder};
 
 const SETTINGS_BACKDROP_ID: &str = "settings_dialog_backdrop";
@@ -19,6 +21,7 @@ pub struct SettingsDraft {
     pub recent_folders_limit: usize,
     pub quick_copy_dir: Option<PathBuf>,
     pub thumb_size: f32,
+    pub file_list_font_size: f32,
     pub show_file_list_pane: bool,
     pub show_right_pane: bool,
     pub viewer_in_thumb_pane_only: bool,
@@ -33,6 +36,9 @@ impl SettingsDraft {
             recent_folders_limit: config.recent_folders_limit.min(RECENT_FOLDERS_LIMIT_MAX),
             quick_copy_dir: config.quick_copy_dir.clone(),
             thumb_size: config.thumb_size.clamp(80.0, 280.0),
+            file_list_font_size: config
+                .file_list_font_size
+                .clamp(FILE_LIST_FONT_SIZE_MIN, FILE_LIST_FONT_SIZE_MAX),
             show_file_list_pane: config.show_file_list_pane,
             show_right_pane: config.show_right_pane,
             viewer_in_thumb_pane_only: config.viewer_in_thumb_pane_only,
@@ -268,6 +274,18 @@ pub fn render_settings_dialog(
                                 egui::Slider::new(&mut draft.thumb_size, 80.0..=280.0)
                                     .suffix(" px")
                                     .fixed_decimals(0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("ファイルリスト文字サイズ:");
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut draft.file_list_font_size,
+                                    FILE_LIST_FONT_SIZE_MIN..=FILE_LIST_FONT_SIZE_MAX,
+                                )
+                                .step_by(0.5)
+                                .suffix(" px")
+                                .fixed_decimals(1),
                             );
                         });
                         ui.checkbox(&mut draft.show_file_list_pane, "ファイルリストペインを表示");

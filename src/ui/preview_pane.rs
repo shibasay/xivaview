@@ -222,7 +222,19 @@ fn render_action_buttons(
 }
 
 fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry, metadata: Option<&ImageMetadata>) {
-    egui::Grid::new("preview_meta_grid")
+    render_metadata_with_id(ui, "preview", entry, metadata);
+}
+
+/// Renders file information and EXIF details with a caller-supplied `id_salt`
+/// so multiple panes (e.g. a Dual-Pane filer) can render simultaneously
+/// without `egui::Grid` ID collisions.
+pub fn render_metadata_with_id(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    entry: &MediaEntry,
+    metadata: Option<&ImageMetadata>,
+) {
+    egui::Grid::new(format!("{id_salt}_meta_grid"))
         .num_columns(2)
         .striped(true)
         .show(ui, |ui| {
@@ -263,7 +275,7 @@ fn render_metadata(ui: &mut egui::Ui, entry: &MediaEntry, metadata: Option<&Imag
                 ui.colored_label(MUTED_TEXT, "EXIF 情報なし");
             }
             Some(meta) => {
-                egui::Grid::new("preview_exif_grid")
+                egui::Grid::new(format!("{id_salt}_exif_grid"))
                     .num_columns(2)
                     .striped(true)
                     .show(ui, |ui| {

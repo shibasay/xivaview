@@ -2,7 +2,8 @@
 
 use crate::model::{SortKey, SortOrder};
 use crate::ui::icons::{
-    icon_button, icon_button_enabled, icon_button_state, icon_toggle_button, paint_small_icon, Icon,
+    icon_button, icon_button_enabled, icon_button_state, icon_toggle_button, icon_text_button,
+    paint_small_icon, Icon,
 };
 
 /// Actions produced by the toolbar UI.
@@ -40,6 +41,8 @@ pub enum ToolbarAction {
     DeleteSelected { permanent: bool },
     /// Open the unified settings dialog (`設定` / `Ctrl+,`).
     OpenSettings,
+    /// Toggle between Viewer Mode and Dual-Pane Filer Mode (`Ctrl+2`).
+    ToggleDualFiler,
 }
 
 /// File operation button enablement & clipboard summary for the toolbar.
@@ -246,6 +249,16 @@ pub fn render_toolbar(
         if icon_toggle_button(ui, *show_right_pane, Icon::PanelRight, pane_tip).clicked() {
             *show_right_pane = !*show_right_pane;
             actions.push(ToolbarAction::ToggleRightPane);
+        }
+
+        ui.separator();
+
+        // ---- Mode switch -------------------------------------------------
+        if icon_text_button(ui, Icon::PanelList, "2ペイン")
+            .on_hover_text("2ペインファイラーモードへ切替 (Ctrl+2)")
+            .clicked()
+        {
+            actions.push(ToolbarAction::ToggleDualFiler);
         }
 
         ui.separator();

@@ -9,10 +9,14 @@ use crate::fs_win::format_modified_local;
 use crate::model::{format_file_size, MediaEntry, MediaKind, SortKey, SortOrder};
 use crate::ui::thumb_grid::GridAction;
 
-const ROW_HEIGHT: f32 = 22.0;
 const HEADER_HEIGHT: f32 = 24.0;
 const DATE_COL_W: f32 = 116.0;
 const SIZE_COL_W: f32 = 66.0;
+
+/// Computes a comfortable row height for a given file list font size.
+pub fn file_list_row_height(font_size: f32) -> f32 {
+    (font_size * 1.65).round().max(font_size + 7.0)
+}
 
 /// Result returned from [`render_file_list`].
 pub struct FileListResult {
@@ -102,7 +106,11 @@ pub fn render_file_list(
     can_paste: bool,
     cut_path: Option<&Path>,
     scroll_to_selection: bool,
+    font_size: f32,
 ) -> FileListResult {
+    let font_size = font_size.clamp(9.0, 22.0);
+    let row_height = file_list_row_height(font_size);
+    let sub_font_size = (font_size - 1.0).max(8.5);
     let avail_w = ui.available_width().max(180.0);
     let show_size = avail_w >= 290.0;
     let size_w = if show_size { SIZE_COL_W } else { 0.0 };
@@ -138,7 +146,7 @@ pub fn render_file_list(
         .auto_shrink([false, false])
         .show_viewport(ui, |ui, viewport| {
             let spacing_y = ui.spacing().item_spacing.y;
-            let row_step = ROW_HEIGHT + spacing_y;
+            let row_step = row_height + spacing_y;
             ui.set_height((row_step * total as f32 - spacing_y).max(0.0));
 
             if scroll_to_selection {
@@ -146,7 +154,7 @@ pub fn render_file_list(
                     let target_y = ui.max_rect().top() + pos as f32 * row_step;
                     let target_rect = egui::Rect::from_min_size(
                         egui::pos2(ui.max_rect().left(), target_y),
-                        egui::vec2(1.0, ROW_HEIGHT),
+                        egui::vec2(1.0, row_height),
                     );
                     ui.scroll_to_rect(target_rect, None);
                 }
@@ -166,12 +174,12 @@ pub fn render_file_list(
                     .get(filtered_pos)
                     .and_then(|&idx| entries.get(idx))
                 else {
-                    ui.allocate_exact_size(egui::vec2(row_width, ROW_HEIGHT), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(row_width, row_height), egui::Sense::hover());
                     continue;
                 };
 
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(row_width, ROW_HEIGHT), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(row_width, row_height), egui::Sense::click());
 
                 let is_selected = selected_filtered_pos == Some(filtered_pos);
                 let is_cut = cut_path.is_some_and(|cut| {
@@ -239,7 +247,7 @@ pub fn render_file_list(
                         egui::pos2(name_rect.min.x + 6.0, name_rect.center().y),
                         Align2::LEFT_CENTER,
                         format!("{}{}", prefix, entry.name),
-                        FontId::proportional(12.5),
+                        FontId::proportional(font_size),
                         text_color,
                     );
 
@@ -253,7 +261,7 @@ pub fn render_file_list(
                         egui::pos2(date_rect.min.x + 4.0, date_rect.center().y),
                         Align2::LEFT_CENTER,
                         date_str,
-                        FontId::monospace(11.5),
+                        FontId::monospace(sub_font_size),
                         date_color,
                     );
 
@@ -266,7 +274,7 @@ pub fn render_file_list(
                             egui::pos2(size_rect.max.x - 4.0, size_rect.center().y),
                             Align2::RIGHT_CENTER,
                             format_file_size(entry.size),
-                            FontId::proportional(11.5),
+                            FontId::proportional(sub_font_size),
                             date_color,
                         );
                     }

@@ -4,6 +4,7 @@ mod app;
 mod archive;
 mod config;
 mod decoder;
+mod dual_filer;
 mod exif_info;
 mod file_ops;
 mod fonts;

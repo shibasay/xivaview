@@ -15,6 +15,22 @@ use crate::model::{SortKey, SortOrder};
 pub const DEFAULT_RECENT_FOLDERS_LIMIT: usize = 10;
 /// Upper bound allowed for `AppConfig::recent_folders_limit`.
 pub const RECENT_FOLDERS_LIMIT_MAX: usize = 50;
+/// Default font size (logical px) for file list rows.
+pub const DEFAULT_FILE_LIST_FONT_SIZE: f32 = 12.5;
+/// Minimum allowed file list font size (logical px).
+pub const FILE_LIST_FONT_SIZE_MIN: f32 = 9.0;
+/// Maximum allowed file list font size (logical px).
+pub const FILE_LIST_FONT_SIZE_MAX: f32 = 22.0;
+
+/// Top-level UI mode persisted across sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppMode {
+    /// The classic 4-pane Viewer Mode (default).
+    #[default]
+    Viewer,
+    /// The new Dual-Pane Filer Mode.
+    DualFiler,
+}
 
 /// Persistent user settings for `XiVaView`.
 ///
@@ -56,6 +72,26 @@ pub struct AppConfig {
     /// When `true`, entering the in-window viewer replaces only the central
     /// thumbnail pane, keeping the side panels visible (except in F11 fullscreen).
     pub viewer_in_thumb_pane_only: bool,
+    /// Active UI mode (`Viewer` or `DualFiler`).
+    pub app_mode: AppMode,
+    /// Default folder shown in the left pane of Dual-Pane Filer Mode.
+    pub dual_left_folder: Option<PathBuf>,
+    /// Default folder shown in the right pane of Dual-Pane Filer Mode.
+    pub dual_right_folder: Option<PathBuf>,
+    /// Font size (logical px) for file list rows (row height scales automatically).
+    pub file_list_font_size: f32,
+    /// Outer (preview/info) column width ratio in Dual-Pane left pane (`0.18..=0.72`).
+    pub dual_left_outer_ratio: f32,
+    /// Outer (preview/info) column width ratio in Dual-Pane right pane (`0.18..=0.72`).
+    pub dual_right_outer_ratio: f32,
+    /// Image preview height ratio in Dual-Pane left outer column (`0.20..=0.82`).
+    pub dual_left_preview_ratio: f32,
+    /// Image preview height ratio in Dual-Pane right outer column (`0.20..=0.82`).
+    pub dual_right_preview_ratio: f32,
+    /// Favorites / Drives section height (logical px) in Dual-Pane left pane.
+    pub dual_left_fav_height: f32,
+    /// Favorites / Drives section height (logical px) in Dual-Pane right pane.
+    pub dual_right_fav_height: f32,
 }
 
 impl Default for AppConfig {
@@ -77,6 +113,16 @@ impl Default for AppConfig {
             recent_folders_limit: DEFAULT_RECENT_FOLDERS_LIMIT,
             quick_copy_dir: None,
             viewer_in_thumb_pane_only: true,
+            app_mode: AppMode::Viewer,
+            dual_left_folder: None,
+            dual_right_folder: None,
+            file_list_font_size: DEFAULT_FILE_LIST_FONT_SIZE,
+            dual_left_outer_ratio: 0.44,
+            dual_right_outer_ratio: 0.44,
+            dual_left_preview_ratio: 0.55,
+            dual_right_preview_ratio: 0.55,
+            dual_left_fav_height: 148.0,
+            dual_right_fav_height: 148.0,
         }
     }
 }
@@ -106,6 +152,15 @@ pub fn load_config() -> AppConfig {
         Ok(mut cfg) => {
             cfg.recent_folders_limit = cfg.recent_folders_limit.min(RECENT_FOLDERS_LIMIT_MAX);
             cfg.recent_folders.truncate(cfg.recent_folders_limit);
+            cfg.file_list_font_size = cfg
+                .file_list_font_size
+                .clamp(FILE_LIST_FONT_SIZE_MIN, FILE_LIST_FONT_SIZE_MAX);
+            cfg.dual_left_outer_ratio = cfg.dual_left_outer_ratio.clamp(0.18, 0.72);
+            cfg.dual_right_outer_ratio = cfg.dual_right_outer_ratio.clamp(0.18, 0.72);
+            cfg.dual_left_preview_ratio = cfg.dual_left_preview_ratio.clamp(0.20, 0.82);
+            cfg.dual_right_preview_ratio = cfg.dual_right_preview_ratio.clamp(0.20, 0.82);
+            cfg.dual_left_fav_height = cfg.dual_left_fav_height.clamp(60.0, 420.0);
+            cfg.dual_right_fav_height = cfg.dual_right_fav_height.clamp(60.0, 420.0);
             cfg
         }
         Err(err) => {
@@ -210,6 +265,16 @@ mod tests {
             recent_folders_limit: 15,
             quick_copy_dir: Some(PathBuf::from("D:\\Selected")),
             viewer_in_thumb_pane_only: false,
+            app_mode: AppMode::DualFiler,
+            dual_left_folder: Some(PathBuf::from("C:\\Pictures")),
+            dual_right_folder: Some(PathBuf::from("D:\\Work\\Archive")),
+            file_list_font_size: 14.5,
+            dual_left_outer_ratio: 0.38,
+            dual_right_outer_ratio: 0.48,
+            dual_left_preview_ratio: 0.60,
+            dual_right_preview_ratio: 0.50,
+            dual_left_fav_height: 180.0,
+            dual_right_fav_height: 120.0,
         };
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
@@ -234,10 +299,29 @@ mod tests {
             parsed.viewer_in_thumb_pane_only,
             cfg.viewer_in_thumb_pane_only
         );
+        assert_eq!(parsed.app_mode, cfg.app_mode);
+        assert_eq!(parsed.dual_left_folder, cfg.dual_left_folder);
+        assert_eq!(parsed.dual_right_folder, cfg.dual_right_folder);
+        assert_eq!(parsed.file_list_font_size, cfg.file_list_font_size);
+        assert_eq!(parsed.dual_left_outer_ratio, cfg.dual_left_outer_ratio);
+        assert_eq!(parsed.dual_right_outer_ratio, cfg.dual_right_outer_ratio);
+        assert_eq!(parsed.dual_left_preview_ratio, cfg.dual_left_preview_ratio);
+        assert_eq!(
+            parsed.dual_right_preview_ratio,
+            cfg.dual_right_preview_ratio
+        );
+        assert_eq!(parsed.dual_left_fav_height, cfg.dual_left_fav_height);
+        assert_eq!(parsed.dual_right_fav_height, cfg.dual_right_fav_height);
 
         // Missing key in TOML falls back to default (`true`).
         let legacy: AppConfig = toml::from_str("thumb_size = 180.0\n").expect("legacy parse");
         assert!(legacy.viewer_in_thumb_pane_only);
+        assert_eq!(legacy.file_list_font_size, DEFAULT_FILE_LIST_FONT_SIZE);
+
+        // Legacy configs without the Dual-Pane fields fall back to defaults.
+        assert_eq!(legacy.app_mode, AppMode::Viewer);
+        assert!(legacy.dual_left_folder.is_none());
+        assert!(legacy.dual_right_folder.is_none());
     }
 
     #[test]

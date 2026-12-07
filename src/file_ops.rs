@@ -186,6 +186,34 @@ pub fn rename_file(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Creates a new folder named `name` inside `parent_dir`.
+///
+/// Validates the name via [`validate_new_filename`] and rejects creation when
+/// an entry with the same name already exists under `parent_dir`.
+pub fn create_directory(parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let validated = validate_new_filename(name)?;
+
+    if !parent_dir.is_dir() {
+        return Err(format!(
+            "親フォルダが存在しません: {}",
+            parent_dir.display()
+        ));
+    }
+
+    let target = parent_dir.join(&validated);
+
+    if target.exists() {
+        return Err(format!(
+            "同名のファイルまたはフォルダが既に存在します: {}",
+            validated
+        ));
+    }
+
+    std::fs::create_dir(&target)
+        .map(|_| target)
+        .map_err(|e| format!("フォルダの作成に失敗しました: {}", e))
+}
+
 /// Copies `src` into `dest_dir`, avoiding overwrites with numbered suffixes.
 pub fn copy_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     if !src.is_file() {
@@ -427,6 +455,50 @@ mod tests {
 
         let upper = rename_file(&dst, "NEW.txt").expect("大文字小文字変更に失敗しました");
         assert!(upper.exists());
+    }
+
+    #[test]
+    fn create_directory_creates_folder() {
+        let g = TempDirGuard::new("mkdir");
+        let dir = g.root();
+
+        let created = create_directory(dir, "new folder").expect("フォルダ作成に失敗しました");
+        assert_eq!(created.file_name().unwrap(), "new folder");
+        assert!(created.is_dir());
+
+        let created_jp = create_directory(dir, "報告書")
+            .expect("日本語フォルダ作成に失敗しました");
+        assert!(created_jp.is_dir());
+    }
+
+    #[test]
+    fn create_directory_rejects_duplicates() {
+        let g = TempDirGuard::new("mkdir_dup");
+        let dir = g.root();
+
+        create_directory(dir, "dup").expect("初回フォルダ作成失敗");
+
+        let err = create_directory(dir, "dup").unwrap_err();
+        assert!(err.contains("同名のファイルまたはフォルダが既に存在します"));
+
+        // Same name as an existing file also counts as a duplicate.
+        fs::write(dir.join("dup_file.txt"), b"x").unwrap();
+        let err2 = create_directory(dir, "dup_file.txt").unwrap_err();
+        assert!(err2.contains("同名のファイルまたはフォルダが既に存在します"));
+    }
+
+    #[test]
+    fn create_directory_rejects_invalid_names_and_missing_parent() {
+        let g = TempDirGuard::new("mkdir_invalid");
+        let dir = g.root();
+
+        assert!(create_directory(dir, "").is_err());
+        assert!(create_directory(dir, "..").is_err());
+        assert!(create_directory(dir, "a<b").is_err());
+        assert!(create_directory(dir, "CON").is_err());
+
+        let missing = dir.join("nope");
+        assert!(create_directory(&missing, "x").is_err());
     }
 
     #[test]

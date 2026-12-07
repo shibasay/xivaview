@@ -5,7 +5,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::archive::{list_archive_media, read_archive_entry_bytes};
-use crate::config::{config_file_path, save_config, AppConfig};
+use crate::config::{
+    config_file_path, save_config, AppConfig, AppMode, FILE_LIST_FONT_SIZE_MAX,
+    FILE_LIST_FONT_SIZE_MIN,
+};
+use crate::dual_filer::{DualFilerDialog, DualFilerState, FilerRow, PaneSide};
+use crate::ui::dual_filer::DualFilerUiAction;
 use crate::file_ops::{
     copy_bytes_to_dir, copy_file_to_dir, move_file_to_dir, move_to_recycle_bin,
     permanently_delete_file, pick_destination_folder, rename_file, ClipboardOp, DeleteMode,
@@ -106,6 +111,10 @@ pub struct XiVaViewApp {
     pub focus_filter: bool,
     /// One-shot request to scroll list/grid panes to `selected_filtered_pos`.
     pub pending_scroll_to_selection: bool,
+    /// State of the Dual-Pane Filer Mode (lazily initialized via
+    /// [`XiVaViewApp::ensure_dual_filer_initialized`], so Viewer Mode pays no
+    /// startup cost for it).
+    pub dual_filer: DualFilerState,
 }
 
 impl XiVaViewApp {
@@ -152,13 +161,83 @@ impl XiVaViewApp {
             settings_dialog: SettingsDialogState::default(),
             focus_filter: false,
             pending_scroll_to_selection: false,
+            dual_filer: DualFilerState::new(),
         };
 
         if let Some(location) = initial_location {
             app.navigate_to(location, false);
         }
 
+        if app.config.app_mode == AppMode::DualFiler {
+            app.ensure_dual_filer_initialized();
+        }
+
         app
+    }
+
+    /// Performs one-shot initialization of [`DualFilerState`] from persisted
+    /// settings (no-op once initialized).
+    fn ensure_dual_filer_initialized(&mut self) {
+        let left_initial = self
+            .config
+            .dual_left_folder
+            .clone()
+            .filter(|p| p.exists())
+            .or_else(|| self.current_location.as_ref().map(|l| l.path().to_path_buf()));
+        let right_initial = self
+            .config
+            .dual_right_folder
+            .clone()
+            .filter(|p| p.exists())
+            .or_else(|| left_initial.clone());
+
+        self.dual_filer.ensure_initialized(left_initial, right_initial, self.tree_state.drives.clone());
+    }
+
+    /// Writes the current Dual-Pane Filer folder locations back into
+    /// [`AppConfig`] so they survive restarts.
+    fn sync_dual_filer_paths_to_config(&mut self) {
+        if !self.dual_filer.initialized {
+            return;
+        }
+        if let Some(left) = self
+            .dual_filer
+            .left
+            .location
+            .as_ref()
+            .map(|l| l.path().to_path_buf())
+        {
+            self.config.dual_left_folder = Some(left);
+        }
+        if let Some(right) = self
+            .dual_filer
+            .right
+            .location
+            .as_ref()
+            .map(|l| l.path().to_path_buf())
+        {
+            self.config.dual_right_folder = Some(right);
+        }
+    }
+
+    /// Toggles between Viewer Mode and Dual-Pane Filer Mode (`Ctrl+2`).
+    fn toggle_app_mode(&mut self) {
+        match self.config.app_mode {
+            AppMode::Viewer => {
+                self.in_window_viewer = false;
+                self.ensure_dual_filer_initialized();
+                self.config.app_mode = AppMode::DualFiler;
+            }
+            AppMode::DualFiler => {
+                self.sync_dual_filer_paths_to_config();
+                self.config.app_mode = AppMode::Viewer;
+                // Re-read the Viewer Mode folder so files moved/copied/deleted
+                // in the filer are reflected immediately.
+                if let Some(location) = self.current_location.clone() {
+                    self.navigate_to(location, false);
+                }
+            }
+        }
     }
 
     /// Moves the browser to `loc`.
@@ -830,7 +909,10 @@ impl XiVaViewApp {
     }
 
     fn any_modal_open(&self) -> bool {
-        self.file_dialog.is_open() || self.show_help_dialog || self.settings_dialog.is_open()
+        self.file_dialog.is_open()
+            || self.show_help_dialog
+            || self.settings_dialog.is_open()
+            || !matches!(self.dual_filer.dialog, DualFilerDialog::None)
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
@@ -1062,6 +1144,7 @@ impl XiVaViewApp {
                         self.toggle_favorite_path(path);
                     }
                 }
+                ToolbarAction::ToggleDualFiler => self.toggle_app_mode(),
                 ToolbarAction::SortChanged => self.apply_sort_preserving_selection(),
                 ToolbarAction::FilterChanged => self.apply_filter(),
                 ToolbarAction::ToggleFileListPane | ToolbarAction::ToggleRightPane => {
@@ -1104,6 +1187,262 @@ impl XiVaViewApp {
         }
     }
 
+    /// Global keyboard shortcuts that work in both application modes while no
+    /// modal is open (`Ctrl+2` toggles Viewer ⇔ Dual-Pane Filer Mode).
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.any_modal_open() {
+            return;
+        }
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Num2)) {
+            self.toggle_app_mode();
+        }
+    }
+
+    /// Keyboard shortcuts for Dual-Pane Filer Mode.
+    fn handle_dual_filer_hotkeys(&mut self, ctx: &egui::Context) {
+        let dialog_open = !matches!(self.dual_filer.dialog, DualFilerDialog::None);
+        if ctx.wants_keyboard_input()
+            || self.show_help_dialog
+            || self.settings_dialog.is_open()
+            || dialog_open
+        {
+            return;
+        }
+
+        let keys = ctx.input(|i| {
+            (
+                i.modifiers.ctrl,
+                i.modifiers.alt,
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::Tab),
+                i.key_pressed(egui::Key::F1)
+                    || i
+                        .events
+                        .iter()
+                        .any(|ev| matches!(ev, egui::Event::Text(t) if t == "?")),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Comma),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::PageUp),
+                i.key_pressed(egui::Key::PageDown),
+                i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::End),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F6),
+                i.key_pressed(egui::Key::F7),
+                i.key_pressed(egui::Key::F2),
+                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::N),
+                i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::C),
+                i.key_pressed(egui::Key::M),
+            )
+        });
+        let (ctrl, alt, shift, tab, help, settings, up, down, page_up, page_down, home, end_k,
+              enter, backspace, left, right, f5, f6, f7, f2, del, key_n, key_f, key_a, key_r,
+              key_c, key_m) = keys;
+
+        // Always-available shortcuts.
+        if help {
+            self.show_help_dialog = true;
+            return;
+        }
+        if settings {
+            self.settings_dialog.open(&self.config);
+            return;
+        }
+        if tab {
+            self.dual_filer.active_side = self.dual_filer.active_side.opposite();
+            return;
+        }
+
+        // When a pane is expanded to the full-height viewer, let `render_viewer`
+        // handle all keys (Esc, arrows, zoom, ...).
+        if self.dual_filer.active_pane().expanded_viewer {
+            return;
+        }
+
+        let side = self.dual_filer.active_side;
+
+        // ---- Cursor movement -------------------------------------------------
+        if up {
+            self.dual_filer.active_pane_mut().move_cursor(-1);
+        }
+        if down {
+            self.dual_filer.active_pane_mut().move_cursor(1);
+        }
+        if page_up {
+            self.dual_filer.active_pane_mut().move_cursor(-10);
+        }
+        if page_down {
+            self.dual_filer.active_pane_mut().move_cursor(10);
+        }
+        if home {
+            let pane = self.dual_filer.active_pane_mut();
+            if !pane.filtered_indices.is_empty() {
+                pane.cursor_pos = Some(0);
+                pane.select_single(0);
+                pane.pending_scroll_to_cursor = true;
+            }
+        }
+        if end_k {
+            let pane = self.dual_filer.active_pane_mut();
+            if !pane.filtered_indices.is_empty() {
+                let last = pane.filtered_indices.len() - 1;
+                pane.cursor_pos = Some(last);
+                pane.select_single(last);
+                pane.pending_scroll_to_cursor = true;
+            }
+        }
+
+        // ---- Activation -------------------------------------------------------
+        if enter {
+            let row = self.dual_filer.active_pane().cursor_row().cloned();
+            match row {
+                Some(FilerRow::ParentDir) => {
+                    if let Err(err) = self.dual_filer.active_pane_mut().go_up() {
+                        self.dual_filer.status_message = err;
+                    }
+                }
+                Some(FilerRow::SubFolder(entry)) => {
+                    let loc = if entry.is_archive {
+                        BrowseLocation::Archive(entry.path.clone())
+                    } else {
+                        BrowseLocation::Folder(entry.path.clone())
+                    };
+                    if let Err(err) = self.dual_filer.active_pane_mut().navigate_to(loc, true) {
+                        self.dual_filer.status_message = format!("移動失敗: {}", err);
+                    }
+                }
+                Some(FilerRow::Media(entry)) => match entry.kind {
+                    MediaKind::Image => {
+                        self.dual_filer.active_pane_mut().expanded_viewer = true;
+                    }
+                    MediaKind::Video => match entry.source.as_file_path() {
+                        Some(path) => {
+                            if let Err(err) = open_with_default_app(path) {
+                                self.dual_filer.status_message = err;
+                            }
+                        }
+                        None => {
+                            self.dual_filer.status_message =
+                                "書庫内の動画は直接開けません".to_string();
+                        }
+                    },
+                    MediaKind::Archive => {
+                        if let Some(path) = entry.source.as_file_path() {
+                            let loc = BrowseLocation::Archive(path.to_path_buf());
+                            if let Err(err) =
+                                self.dual_filer.active_pane_mut().navigate_to(loc, true)
+                            {
+                                self.dual_filer.status_message =
+                                    format!("移動失敗: {}", err);
+                            }
+                        }
+                    }
+                },
+                None => {}
+            }
+        }
+        if backspace {
+            if let Err(err) = self.dual_filer.active_pane_mut().go_up() {
+                self.dual_filer.status_message = err;
+            }
+        }
+
+        // ---- Navigation -------------------------------------------------------
+        if left && alt {
+            if let Err(err) = self.dual_filer.active_pane_mut().go_back() {
+                self.dual_filer.status_message = err;
+            }
+        }
+        if right && alt {
+            if let Err(err) = self.dual_filer.active_pane_mut().go_forward() {
+                self.dual_filer.status_message = err;
+            }
+        }
+
+        // ---- File operations -------------------------------------------------
+        if f5 && !ctrl {
+            let msg = self.dual_filer.transfer_selected(side, false);
+            self.status_message = msg;
+        }
+        if key_c && !ctrl {
+            let msg = self.dual_filer.transfer_selected(side, false);
+            self.status_message = msg;
+        }
+        if f6 && !ctrl {
+            let msg = self.dual_filer.transfer_selected(side, true);
+            self.status_message = msg;
+        }
+        if key_m && !ctrl {
+            let msg = self.dual_filer.transfer_selected(side, true);
+            self.status_message = msg;
+        }
+        if f2 && !ctrl {
+            let paths = self.dual_filer.active_pane().selected_file_paths();
+            if let Some(path) = paths.first().cloned() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.dual_filer.dialog = DualFilerDialog::Rename {
+                    side,
+                    target_path: path,
+                    new_name: name,
+                    error: None,
+                    focus_requested: true,
+                };
+            }
+        }
+        if f7 || (key_n && ctrl && shift) {
+            if let Some(dir) = self.dual_filer.active_pane().current_folder_path() {
+                self.dual_filer.dialog = DualFilerDialog::NewFolder {
+                    side,
+                    parent_dir: dir.to_path_buf(),
+                    folder_name: String::new(),
+                    error: None,
+                    focus_requested: true,
+                };
+            }
+        }
+        if del && !ctrl {
+            let paths = self.dual_filer.active_pane().selected_file_paths();
+            if !paths.is_empty() {
+                self.dual_filer.dialog = DualFilerDialog::ConfirmDelete {
+                    side,
+                    paths,
+                    permanent: shift,
+                    confirm_checked: false,
+                };
+            }
+        }
+
+        // ---- Selection & misc -------------------------------------------------
+        if key_f && ctrl {
+            self.dual_filer.active_pane_mut().focus_filter = true;
+        }
+        if key_a && ctrl {
+            self.dual_filer.active_pane_mut().select_all();
+        }
+        if key_r && ctrl {
+            self.tree_state.refresh_drives();
+            self.dual_filer.drives = self.tree_state.drives.clone();
+            for side in [PaneSide::Left, PaneSide::Right] {
+                if let Err(err) = self.dual_filer.pane_mut(side).refresh() {
+                    self.dual_filer.status_message = format!("更新失敗: {}", err);
+                }
+            }
+        }
+    }
+
     fn handle_settings_dialog_action(
         &mut self,
         action: SettingsDialogAction,
@@ -1119,6 +1458,9 @@ impl XiVaViewApp {
                     .quick_copy_dir
                     .map(|p| normalize_windows_path(&p));
                 self.config.thumb_size = draft.thumb_size.clamp(80.0, 280.0);
+                self.config.file_list_font_size = draft
+                    .file_list_font_size
+                    .clamp(FILE_LIST_FONT_SIZE_MIN, FILE_LIST_FONT_SIZE_MAX);
                 self.config.show_file_list_pane = draft.show_file_list_pane;
                 self.config.show_right_pane = draft.show_right_pane;
                 self.config.viewer_in_thumb_pane_only = draft.viewer_in_thumb_pane_only;
@@ -1320,6 +1662,28 @@ impl XiVaViewApp {
             }
         }
 
+        match self.config.app_mode {
+            AppMode::Viewer => self.render_viewer_mode_ui(ctx),
+            AppMode::DualFiler => self.render_dual_filer_mode_ui(ctx),
+        }
+
+        render_help_dialog(ctx, &mut self.show_help_dialog);
+
+        let config_path = config_file_path();
+        let settings_ctx = SettingsDialogContext {
+            recent_count: self.config.recent_folders.len(),
+            disk_cache_count: self.thumb_manager.disk_cache_count(),
+            config_path: config_path.as_deref(),
+        };
+        if let Some(action) =
+            render_settings_dialog(ctx, &mut self.settings_dialog, &settings_ctx)
+        {
+            self.handle_settings_dialog_action(action, ctx);
+        }
+    }
+
+    /// Renders Viewer Mode (toolbar, status bar, side panels, central area).
+    fn render_viewer_mode_ui(&mut self, ctx: &egui::Context) {
         let (hide_browser_chrome, hide_side_panels) = compute_viewer_panel_visibility(
             self.in_window_viewer,
             self.main_viewer_state.is_fullscreen,
@@ -1355,19 +1719,50 @@ impl XiVaViewApp {
         ) {
             self.handle_file_dialog_action(action, ctx);
         }
+    }
 
-        render_help_dialog(ctx, &mut self.show_help_dialog);
+    /// Renders Dual-Pane Filer Mode and processes its UI actions.
+    fn render_dual_filer_mode_ui(&mut self, ctx: &egui::Context) {
+        let any_other_modal_open = self.show_help_dialog || self.settings_dialog.is_open();
+        let actions = crate::ui::dual_filer::render_dual_filer_ui(
+            ctx,
+            &mut self.dual_filer,
+            &mut self.config,
+            &mut self.image_manager,
+            &mut self.thumb_manager,
+            any_other_modal_open,
+        );
 
-        let config_path = config_file_path();
-        let settings_ctx = SettingsDialogContext {
-            recent_count: self.config.recent_folders.len(),
-            disk_cache_count: self.thumb_manager.disk_cache_count(),
-            config_path: config_path.as_deref(),
-        };
-        if let Some(action) =
-            render_settings_dialog(ctx, &mut self.settings_dialog, &settings_ctx)
-        {
-            self.handle_settings_dialog_action(action, ctx);
+        for action in actions {
+            match action {
+                DualFilerUiAction::SwitchToViewerMode => {
+                    self.toggle_app_mode();
+                }
+                DualFilerUiAction::ToggleFavorite(path) => {
+                    self.toggle_favorite_path(path);
+                }
+                DualFilerUiAction::OpenExternal(path) => {
+                    if let Err(err) = open_with_default_app(&path) {
+                        self.dual_filer.status_message = err;
+                    }
+                }
+                DualFilerUiAction::RevealInExplorer(path) => {
+                    if let Err(err) = reveal_in_explorer(&path) {
+                        self.dual_filer.status_message = err;
+                    }
+                }
+                DualFilerUiAction::RefreshDrives => {
+                    self.tree_state.refresh_drives();
+                    self.dual_filer.drives = self.tree_state.drives.clone();
+                }
+                DualFilerUiAction::OpenSettings => {
+                    self.show_help_dialog = false;
+                    self.settings_dialog.open(&self.config);
+                }
+                DualFilerUiAction::ShowHelp => {
+                    self.show_help_dialog = true;
+                }
+            }
         }
     }
 
@@ -1605,6 +2000,7 @@ impl XiVaViewApp {
                         can_paste,
                         cut_path.as_deref(),
                         scroll_to_selection,
+                        self.config.file_list_font_size,
                     );
                     sort_changed = res.sort_changed;
                     list_actions = res.actions;
@@ -1780,13 +2176,22 @@ impl eframe::App for XiVaViewApp {
         self.thumb_manager.poll_results(ctx);
         self.image_manager.poll_results(ctx);
         self.capture_window_size(ctx);
-        if !self.in_window_viewer {
-            self.handle_hotkeys(ctx);
+        self.handle_global_shortcuts(ctx);
+        match self.config.app_mode {
+            AppMode::Viewer => {
+                if !self.in_window_viewer {
+                    self.handle_hotkeys(ctx);
+                }
+            }
+            AppMode::DualFiler => {
+                self.handle_dual_filer_hotkeys(ctx);
+            }
         }
         self.render_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.sync_dual_filer_paths_to_config();
         let _ = save_config(&self.config);
     }
 }
