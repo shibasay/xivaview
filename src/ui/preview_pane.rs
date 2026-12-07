@@ -2,6 +2,7 @@
 
 use crate::exif_info::ImageMetadata;
 use crate::model::{format_file_size, MediaEntry, MediaKind};
+use crate::ui::icons::{icon_button, icon_button_state, icon_text_button, Icon};
 use crate::ui::thumb_grid::fit_rect;
 
 /// Muted label colour.
@@ -125,28 +126,46 @@ fn render_action_buttons(
     actions: &mut Vec<PreviewAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
         match entry.kind {
             MediaKind::Image => {
-                if ui.button("拡大表示 (Enter)").clicked() {
+                if icon_text_button(ui, Icon::Maximize, "拡大表示")
+                    .on_hover_text("拡大表示 (Enter)")
+                    .clicked()
+                {
                     actions.push(PreviewAction::OpenInWindow);
                 }
-                if ui.button("別ウィンドウで開く").clicked() {
+                if icon_text_button(ui, Icon::ExternalLink, "別ウィンドウ")
+                    .on_hover_text("別ウィンドウで開く")
+                    .clicked()
+                {
                     actions.push(PreviewAction::OpenDetached);
                 }
             }
             MediaKind::Video => {
-                if ui.button("外部プレイヤーで再生 (Enter)").clicked() {
+                if icon_text_button(ui, Icon::Play, "外部再生")
+                    .on_hover_text("外部プレイヤーで再生 (Enter)")
+                    .clicked()
+                {
                     actions.push(PreviewAction::OpenExternal);
                 }
             }
             MediaKind::Archive => {
-                if ui.button("書庫を開く (Enter)").clicked() {
+                if icon_text_button(ui, Icon::Archive, "書庫を開く")
+                    .on_hover_text("書庫を開く (Enter)")
+                    .clicked()
+                {
                     actions.push(PreviewAction::OpenInWindow);
                 }
             }
         }
 
-        if entry.source.as_file_path().is_some() && ui.button("Explorer で表示").clicked() {
+        if entry.source.as_file_path().is_some()
+            && icon_text_button(ui, Icon::FolderOpen, "Explorer")
+                .on_hover_text("Explorer で表示")
+                .clicked()
+        {
             actions.push(PreviewAction::RevealInExplorer);
         }
     });
@@ -154,34 +173,31 @@ fn render_action_buttons(
     if entry.source.as_file_path().is_some() {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("コピー")
-                .on_hover_text("コピー (Ctrl+C)")
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            if icon_button(ui, Icon::Copy, "コピー (Ctrl+C)").clicked() {
                 actions.push(PreviewAction::CopyClipboard);
             }
-            if ui
-                .button("移動(切取)")
-                .on_hover_text("移動準備 / 切り取り (Ctrl+X)")
-                .clicked()
-            {
+            if icon_button(ui, Icon::Scissors, "移動準備 / 切り取り (Ctrl+X)").clicked() {
                 actions.push(PreviewAction::CutClipboard);
             }
-            if ui
-                .add_enabled(can_paste, egui::Button::new("貼り付け"))
-                .on_hover_text("ここへ貼り付け (Ctrl+V)")
-                .clicked()
+            if icon_button_state(
+                ui,
+                can_paste,
+                can_paste,
+                Icon::ClipboardPaste,
+                "ここへ貼り付け (Ctrl+V)",
+            )
+            .clicked()
             {
                 actions.push(PreviewAction::Paste);
             }
-            if ui
-                .button(
-                    egui::RichText::new("削除")
-                        .color(egui::Color32::from_rgb(255, 130, 130)),
-                )
-                .on_hover_text("ゴミ箱へ移動 (Del) / Shift+クリックで完全削除")
-                .clicked()
+            if icon_button(
+                ui,
+                Icon::Trash,
+                "ゴミ箱へ移動 (Del)\n※ Shift+クリック で完全削除",
+            )
+            .clicked()
             {
                 if ui.input(|i| i.modifiers.shift) {
                     actions.push(PreviewAction::PermanentDelete);
@@ -189,17 +205,16 @@ fn render_action_buttons(
                     actions.push(PreviewAction::Delete);
                 }
             }
-        });
 
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("名前変更 (F2)").clicked() {
+            ui.separator();
+
+            if icon_button(ui, Icon::Rename, "名前変更 (F2)").clicked() {
                 actions.push(PreviewAction::Rename);
             }
-            if ui.button("フォルダへ移動 (M)").clicked() {
+            if icon_button(ui, Icon::FolderMove, "フォルダへ移動 (M)").clicked() {
                 actions.push(PreviewAction::Move);
             }
-            if ui.button("フォルダへコピー (C)").clicked() {
+            if icon_button(ui, Icon::FolderCopy, "フォルダへコピー (C)").clicked() {
                 actions.push(PreviewAction::Copy);
             }
         });

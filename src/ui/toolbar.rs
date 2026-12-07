@@ -1,6 +1,9 @@
 //! Top toolbar for `XiVaView`.
 
 use crate::model::{SortKey, SortOrder};
+use crate::ui::icons::{
+    icon_button, icon_button_enabled, icon_button_state, icon_toggle_button, paint_small_icon, Icon,
+};
 
 /// Actions produced by the toolbar UI.
 #[derive(Debug, Clone)]
@@ -67,33 +70,19 @@ pub fn render_toolbar(
     let mut actions: Vec<ToolbarAction> = Vec::new();
 
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+
         // ---- Navigation ---------------------------------------------------
-        if ui
-            .add_enabled(can_back, egui::Button::new("◀"))
-            .on_hover_text("戻る (Alt+Left)")
-            .clicked()
-        {
+        if icon_button_enabled(ui, can_back, Icon::ArrowLeft, "戻る (Alt+Left)").clicked() {
             actions.push(ToolbarAction::GoBack);
         }
-        if ui
-            .add_enabled(can_forward, egui::Button::new("▶"))
-            .on_hover_text("進む (Alt+Right)")
-            .clicked()
-        {
+        if icon_button_enabled(ui, can_forward, Icon::ArrowRight, "進む (Alt+Right)").clicked() {
             actions.push(ToolbarAction::GoForward);
         }
-        if ui
-            .add_enabled(can_up, egui::Button::new("▲"))
-            .on_hover_text("親フォルダへ (Backspace)")
-            .clicked()
-        {
+        if icon_button_enabled(ui, can_up, Icon::ArrowUp, "親フォルダへ (Backspace)").clicked() {
             actions.push(ToolbarAction::GoUp);
         }
-        if ui
-            .button("⟳")
-            .on_hover_text("現在のフォルダを再読み込み (F5)")
-            .clicked()
-        {
+        if icon_button(ui, Icon::Refresh, "現在のフォルダを再読み込み (F5)").clicked() {
             actions.push(ToolbarAction::Refresh);
         }
 
@@ -110,16 +99,17 @@ pub fn render_toolbar(
         }
 
         // ---- Favorites ----------------------------------------------------
-        let favorite_label = if is_favorite { "★" } else { "☆" };
-        if ui
-            .button(favorite_label)
-            .on_hover_text(if is_favorite {
-                "お気に入りから外す"
-            } else {
-                "お気に入りに追加"
-            })
-            .clicked()
-        {
+        let fav_icon = if is_favorite {
+            Icon::StarFilled
+        } else {
+            Icon::Star
+        };
+        let fav_tip = if is_favorite {
+            "お気に入りから外す"
+        } else {
+            "お気に入りに追加"
+        };
+        if icon_toggle_button(ui, is_favorite, fav_icon, fav_tip).clicked() {
             actions.push(ToolbarAction::ToggleFavorite);
         }
 
@@ -141,20 +131,12 @@ pub fn render_toolbar(
                 }
             });
 
-        let order_label = if *sort_order == SortOrder::Asc {
-            "↑"
+        let (order_icon, order_tip) = if *sort_order == SortOrder::Asc {
+            (Icon::SortAsc, "昇順 → 降順")
         } else {
-            "↓"
+            (Icon::SortDesc, "降順 → 昇順")
         };
-        if ui
-            .button(order_label)
-            .on_hover_text(if *sort_order == SortOrder::Asc {
-                "昇順 → 降順"
-            } else {
-                "降順 → 昇順"
-            })
-            .clicked()
-        {
+        if icon_button(ui, order_icon, order_tip).clicked() {
             *sort_order = if *sort_order == SortOrder::Asc {
                 SortOrder::Desc
             } else {
@@ -166,6 +148,8 @@ pub fn render_toolbar(
         ui.separator();
 
         // ---- Filter -------------------------------------------------------
+        paint_small_icon(ui, Icon::Search, 20.0, egui::Color32::from_gray(150))
+            .on_hover_text("ファイル名で絞り込み (Ctrl+F)");
         let filter_resp = ui.add(
             egui::TextEdit::singleline(filter_query)
                 .hint_text("フィルタ... (Ctrl+F)")
@@ -178,11 +162,7 @@ pub fn render_toolbar(
         if filter_resp.changed() {
             actions.push(ToolbarAction::FilterChanged);
         }
-        if ui
-            .button("×")
-            .on_hover_text("フィルタをクリア")
-            .clicked()
-            && !filter_query.is_empty()
+        if icon_button_enabled(ui, !filter_query.is_empty(), Icon::X, "フィルタをクリア").clicked()
         {
             filter_query.clear();
             actions.push(ToolbarAction::FilterChanged);
@@ -191,48 +171,50 @@ pub fn render_toolbar(
         ui.separator();
 
         // ---- Explorer-style File Operations --------------------------------
-        if ui
-            .add_enabled(file_ops.can_operate_file, egui::Button::new("コピー"))
-            .on_hover_text("選択ファイルをコピー (Ctrl+C)")
-            .clicked()
+        if icon_button_enabled(
+            ui,
+            file_ops.can_operate_file,
+            Icon::Copy,
+            "選択ファイルをコピー (Ctrl+C)",
+        )
+        .clicked()
         {
             actions.push(ToolbarAction::CopySelected);
         }
-        if ui
-            .add_enabled(file_ops.can_operate_file, egui::Button::new("移動(切取)"))
-            .on_hover_text("選択ファイルを切り取り/移動準備 (Ctrl+X)")
-            .clicked()
+        if icon_button_enabled(
+            ui,
+            file_ops.can_operate_file,
+            Icon::Scissors,
+            "選択ファイルを切り取り / 移動準備 (Ctrl+X)",
+        )
+        .clicked()
         {
             actions.push(ToolbarAction::CutSelected);
         }
 
-        let paste_btn = if file_ops.can_paste {
-            egui::Button::new(egui::RichText::new("貼り付け").color(egui::Color32::WHITE))
-                .fill(egui::Color32::from_rgb(0, 100, 180))
-        } else {
-            egui::Button::new("貼り付け")
-        };
         let paste_hint = match file_ops.clipboard_summary {
             Some(summary) => format!("ここへ貼り付け (Ctrl+V)\n対象: {}", summary),
             None => "ここへ貼り付け (Ctrl+V)".to_string(),
         };
-        if ui
-            .add_enabled(file_ops.can_paste, paste_btn)
-            .on_hover_text(paste_hint)
-            .clicked()
+        if icon_button_state(
+            ui,
+            file_ops.can_paste,
+            file_ops.can_paste,
+            Icon::ClipboardPaste,
+            &paste_hint,
+        )
+        .clicked()
         {
             actions.push(ToolbarAction::Paste);
         }
 
-        let delete_btn = egui::Button::new(
-            egui::RichText::new("削除").color(egui::Color32::from_rgb(255, 130, 130)),
-        );
-        if ui
-            .add_enabled(file_ops.can_operate_file, delete_btn)
-            .on_hover_text(
-                "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
-            )
-            .clicked()
+        if icon_button_enabled(
+            ui,
+            file_ops.can_operate_file,
+            Icon::Trash,
+            "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
+        )
+        .clicked()
         {
             let permanent = ui.input(|i| i.modifiers.shift);
             actions.push(ToolbarAction::DeleteSelected { permanent });
@@ -241,49 +223,43 @@ pub fn render_toolbar(
         ui.separator();
 
         // ---- View ---------------------------------------------------------
+        paint_small_icon(ui, Icon::Grid, 20.0, egui::Color32::from_gray(165))
+            .on_hover_text("サムネイルサイズ");
         ui.add(egui::Slider::new(thumb_size, 80.0..=280.0).show_value(false))
             .on_hover_text("サムネイルサイズ");
 
-        let list_label = if *show_file_list_pane {
-            "リスト: ON"
+        let list_tip = if *show_file_list_pane {
+            "ファイルリストペインを非表示"
         } else {
-            "リスト: OFF"
+            "ファイルリストペインを表示"
         };
-        if ui
-            .button(list_label)
-            .on_hover_text("ファイルリストペインの表示を切り替える")
-            .clicked()
-        {
+        if icon_toggle_button(ui, *show_file_list_pane, Icon::PanelList, list_tip).clicked() {
             *show_file_list_pane = !*show_file_list_pane;
             actions.push(ToolbarAction::ToggleFileListPane);
         }
 
-        let pane_label = if *show_right_pane {
-            "詳細パネル: ON"
+        let pane_tip = if *show_right_pane {
+            "詳細パネルを非表示"
         } else {
-            "詳細パネル: OFF"
+            "詳細パネルを表示"
         };
-        if ui
-            .button(pane_label)
-            .on_hover_text("詳細パネルの表示を切り替える")
-            .clicked()
-        {
+        if icon_toggle_button(ui, *show_right_pane, Icon::PanelRight, pane_tip).clicked() {
             *show_right_pane = !*show_right_pane;
             actions.push(ToolbarAction::ToggleRightPane);
         }
 
-        if ui
-            .button("設定")
-            .on_hover_text("設定を開く (Ctrl+,)")
-            .clicked()
-        {
+        ui.separator();
+
+        if icon_button(ui, Icon::Settings, "設定を開く (Ctrl+,)").clicked() {
             actions.push(ToolbarAction::OpenSettings);
         }
 
-        if ui
-            .button("?")
-            .on_hover_text("キーボードショートカット・操作ガイド (F1)")
-            .clicked()
+        if icon_button(
+            ui,
+            Icon::HelpCircle,
+            "キーボードショートカット・操作ガイド (F1)",
+        )
+        .clicked()
         {
             actions.push(ToolbarAction::ShowHelp);
         }

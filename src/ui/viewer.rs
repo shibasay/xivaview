@@ -12,8 +12,9 @@ use egui::Color32;
 use crate::exif_info::ImageMetadata;
 use crate::image_manager::ImageStatus;
 use crate::model::{format_file_size, EntrySource, MediaEntry};
+use crate::ui::icons::{icon_button, icon_toggle_button, Icon};
 
-const TOOLBAR_MAX_Y: f32 = 52.0;
+const TOOLBAR_MAX_Y: f32 = 64.0;
 const CANVAS_BG: Color32 = Color32::from_gray(18);
 const HUD_BORDER: Color32 = Color32::from_gray(70);
 
@@ -237,7 +238,7 @@ pub fn render_viewer(
     let canvas_rect_est = egui::Rect::from_min_max(
         egui::pos2(
             viewport_rect.min.x,
-            viewport_rect.min.y + if show_bar { 36.0 } else { 0.0 },
+            viewport_rect.min.y + if show_bar { 46.0 } else { 0.0 },
         ),
         viewport_rect.max,
     );
@@ -328,12 +329,14 @@ pub fn render_viewer(
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let close_label = if chrome.is_detached {
-                        "閉じる (Esc)"
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    let (close_icon, close_tip) = if chrome.is_detached {
+                        (Icon::X, "閉じる (Esc)")
                     } else {
-                        "← 一覧へ戻る (Esc)"
+                        (Icon::ArrowLeft, "一覧へ戻る (Esc)")
                     };
-                    if ui.button(close_label).clicked() {
+                    if icon_button(ui, close_icon, close_tip).clicked() {
                         actions.push(ViewerAction::Close);
                     }
 
@@ -373,66 +376,84 @@ pub fn render_viewer(
 
                     ui.separator();
 
-                    if ui.button("◀ 前へ").clicked() {
+                    if icon_button(ui, Icon::ChevronLeft, "前の画像 (← / Backspace)").clicked() {
                         actions.push(ViewerAction::Prev);
                     }
-                    if ui.button("次へ ▶").clicked() {
+                    if icon_button(ui, Icon::ChevronRight, "次の画像 (→ / Space)").clicked() {
                         actions.push(ViewerAction::Next);
                     }
 
                     ui.separator();
 
-                    if ui.button("-").on_hover_text("縮小 (-)").clicked() {
+                    if icon_button(ui, Icon::ZoomOut, "縮小 (-)").clicked() {
                         state.zoom_by(1.0 / 1.25, fit_scale_est, canvas_rect_est.center(), None);
                     }
-                    ui.label(format!("{:.0}%", bar_scale * ppp * 100.0));
-                    if ui.button("+").on_hover_text("拡大 (+)").clicked() {
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}%", bar_scale * ppp * 100.0))
+                            .color(Color32::from_gray(205)),
+                    );
+                    if icon_button(ui, Icon::ZoomIn, "拡大 (+)").clicked() {
                         state.zoom_by(1.25, fit_scale_est, canvas_rect_est.center(), None);
                     }
-                    if ui.button("フィット (0)").clicked() {
+                    if icon_toggle_button(
+                        ui,
+                        state.fit_mode,
+                        Icon::FitScreen,
+                        "ウィンドウにフィット (0)",
+                    )
+                    .clicked()
+                    {
                         state.set_fit();
                     }
-                    if ui.button("100% (1)").clicked() {
+                    if icon_button(ui, Icon::ActualSize, "等倍表示 100% (1)").clicked() {
                         state.set_actual_size(actual_pixel_scale);
                     }
 
                     ui.separator();
 
-                    if ui.button("↻ 90°").on_hover_text("時計回りに90°回転 (R)").clicked() {
+                    if icon_button(ui, Icon::RotateCw, "時計回りに90°回転 (R)").clicked() {
                         state.rotate_cw();
                     }
 
-                    if ui
-                        .selectable_label(state.show_exif_overlay, "EXIF (I)")
-                        .clicked()
+                    if icon_toggle_button(
+                        ui,
+                        state.show_exif_overlay,
+                        Icon::Info,
+                        "EXIF 情報オーバーレイ (I)",
+                    )
+                    .clicked()
                     {
                         state.show_exif_overlay = !state.show_exif_overlay;
                     }
 
-                    if ui
-                        .selectable_label(state.is_fullscreen, "全画面 (F11)")
-                        .clicked()
-                    {
+                    let (fs_icon, fs_tip) = if state.is_fullscreen {
+                        (Icon::Minimize, "全画面を解除 (F11 / Esc)")
+                    } else {
+                        (Icon::Maximize, "全画面表示 (F11)")
+                    };
+                    if icon_toggle_button(ui, state.is_fullscreen, fs_icon, fs_tip).clicked() {
                         toggle_fullscreen = true;
                     }
 
                     if !chrome.is_detached
                         && entry.is_some_and(|e| e.source.as_file_path().is_some())
-                        && ui
-                            .button(
-                                egui::RichText::new("削除 (Del)")
-                                    .color(Color32::from_rgb(255, 140, 140)),
-                            )
-                            .on_hover_text(
-                                "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
-                            )
-                            .clicked()
                     {
-                        let permanent = ctx.input(|i| i.modifiers.shift);
-                        actions.push(ViewerAction::DeleteCurrent { permanent });
+                        ui.separator();
+                        if icon_button(
+                            ui,
+                            Icon::Trash,
+                            "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
+                        )
+                        .clicked()
+                        {
+                            let permanent = ctx.input(|i| i.modifiers.shift);
+                            actions.push(ViewerAction::DeleteCurrent { permanent });
+                        }
                     }
 
-                    if !chrome.is_detached && ui.button("別ウィンドウで開く").clicked() {
+                    if !chrome.is_detached
+                        && icon_button(ui, Icon::ExternalLink, "別ウィンドウで開く").clicked()
+                    {
                         actions.push(ViewerAction::PopOutDetached);
                     }
                 });
