@@ -131,6 +131,11 @@ impl Default for AppConfig {
 ///
 /// Returns `None` when the platform user configuration directory is unavailable.
 pub fn config_file_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("XIVAVIEW_CONFIG_PATH") {
+        if !override_path.is_empty() {
+            return Some(PathBuf::from(override_path));
+        }
+    }
     directories::ProjectDirs::from("", "", "XiVaView")
         .map(|dirs| dirs.config_dir().join("config.toml"))
 }

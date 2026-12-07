@@ -115,6 +115,8 @@ pub struct XiVaViewApp {
     /// [`XiVaViewApp::ensure_dual_filer_initialized`], so Viewer Mode pays no
     /// startup cost for it).
     pub dual_filer: DualFilerState,
+    /// Optional automated screenshot capture target (`XIVAVIEW_SCREENSHOT_OUT`).
+    auto_screenshot: Option<(PathBuf, std::time::Instant, bool)>,
 }
 
 impl XiVaViewApp {
@@ -162,6 +164,9 @@ impl XiVaViewApp {
             focus_filter: false,
             pending_scroll_to_selection: false,
             dual_filer: DualFilerState::new(),
+            auto_screenshot: std::env::var_os("XIVAVIEW_SCREENSHOT_OUT")
+                .filter(|v| !v.is_empty())
+                .map(|v| (PathBuf::from(v), std::time::Instant::now(), false)),
         };
 
         if let Some(location) = initial_location {
@@ -170,6 +175,20 @@ impl XiVaViewApp {
 
         if app.config.app_mode == AppMode::DualFiler {
             app.ensure_dual_filer_initialized();
+            if app.auto_screenshot.is_some() {
+                for pane in [&mut app.dual_filer.left, &mut app.dual_filer.right] {
+                    if let Some(pos) = pane
+                        .filtered_indices
+                        .iter()
+                        .position(|&idx| matches!(pane.rows.get(idx), Some(FilerRow::Media(_))))
+                    {
+                        pane.select_single(pos);
+                    }
+                }
+            }
+        } else if app.auto_screenshot.is_some() {
+            // Keep personal root folders collapsed in automated demo screenshots.
+            app.tree_state.expanded.clear();
         }
 
         app
@@ -2188,11 +2207,61 @@ impl eframe::App for XiVaViewApp {
             }
         }
         self.render_ui(ctx);
+        self.handle_auto_screenshot(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.sync_dual_filer_paths_to_config();
-        let _ = save_config(&self.config);
+        if self.auto_screenshot.is_none() {
+            self.sync_dual_filer_paths_to_config();
+            let _ = save_config(&self.config);
+        }
+    }
+}
+
+impl XiVaViewApp {
+    fn handle_auto_screenshot(&mut self, ctx: &egui::Context) {
+        let Some((out_path, started_at, requested)) = self.auto_screenshot.as_mut() else {
+            return;
+        };
+
+        // Check if screenshot arrived in this frame's events.
+        let mut captured: Option<std::sync::Arc<egui::ColorImage>> = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    captured = Some(std::sync::Arc::clone(image));
+                }
+            }
+        });
+
+        if let Some(img) = captured {
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let [w, h] = img.size;
+            let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+            let _ = image::save_buffer(
+                &*out_path,
+                &raw,
+                w as u32,
+                h as u32,
+                image::ColorType::Rgba8,
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if !*requested {
+            if started_at.elapsed() >= std::time::Duration::from_millis(1600) {
+                *requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::UserData::default(),
+                ));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            ctx.request_repaint();
+        }
     }
 }
 

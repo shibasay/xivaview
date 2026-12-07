@@ -26,7 +26,7 @@ use crate::ui::thumb_grid::fit_rect;
 /// Accent colour used to highlight the active pane's chrome.
 const ACTIVE_ACCENT: Color32 = Color32::from_rgb(74, 144, 226);
 /// Width of the centre action bar (fixed).
-const CENTER_BAR_WIDTH: f32 = 88.0;
+const CENTER_BAR_WIDTH: f32 = 96.0;
 /// Gap between the panes and the centre bar.
 const SPACING: f32 = 8.0;
 /// Muted text colour.
@@ -293,7 +293,7 @@ fn render_top_bar(
     let row_h = 34.0;
     let (full_rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
-    let center_w = 132.0;
+    let center_w = 148.0;
     let half_w = ((full_rect.width() - center_w - SPACING * 2.0) / 2.0).max(120.0);
 
     let left_rect = egui::Rect::from_min_max(
