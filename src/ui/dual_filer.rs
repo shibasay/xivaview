@@ -525,6 +525,7 @@ fn render_pane_side(
             ctx,
             state,
             image_manager,
+            thumb_manager,
             events,
             side,
             any_other_modal_open,
@@ -914,11 +915,18 @@ fn render_preview_card(
     match entry.kind {
         MediaKind::Image => {
             image_manager.ensure_requested(entry);
+            let mut full_ready = false;
             tex = match image_manager.request_or_get(entry) {
-                ImageStatus::Ready(loaded) => loaded.frames.first().map(|f| f.texture.clone()),
+                ImageStatus::Ready(loaded) => {
+                    full_ready = true;
+                    loaded.frames.first().map(|f| f.texture.clone())
+                }
                 ImageStatus::Failed(_) => None,
                 ImageStatus::Loading => None,
             };
+            if full_ready {
+                prefetch_pane_neighbors(_state.pane(side), image_manager);
+            }
             if tex.is_none() {
                 if let ThumbStatus::Ready(t) = thumb_manager.request_or_get(entry) {
                     tex = Some(t.clone());
@@ -1687,11 +1695,48 @@ fn active_pane_first_path(state: &DualFilerState) -> Option<PathBuf> {
 
 // ───────────────────────── Expanded viewer pane ──────────────────────────────
 
+/// Prefetches up to 2 image entries before and 2 after the pane's current cursor.
+fn prefetch_pane_neighbors(pane: &FilerPaneState, image_manager: &mut ImageManager) {
+    let Some(cur) = pane.cursor_pos else {
+        return;
+    };
+    let n = pane.filtered_indices.len();
+    if cur >= n {
+        return;
+    }
+
+    let mut back = 0usize;
+    let mut i = cur;
+    while i > 0 && back < 2 {
+        i -= 1;
+        if let Some(FilerRow::Media(entry)) = pane.filtered_indices.get(i).and_then(|&idx| pane.rows.get(idx)) {
+            if entry.kind == MediaKind::Image {
+                image_manager.prefetch_entry(entry);
+                back += 1;
+            }
+        }
+    }
+
+    let mut fwd = 0usize;
+    let mut j = cur;
+    while j + 1 < n && fwd < 2 {
+        j += 1;
+        if let Some(FilerRow::Media(entry)) = pane.filtered_indices.get(j).and_then(|&idx| pane.rows.get(idx)) {
+            if entry.kind == MediaKind::Image {
+                image_manager.prefetch_entry(entry);
+                fwd += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_expanded_pane(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     state: &mut DualFilerState,
     image_manager: &mut ImageManager,
+    thumb_manager: &mut ThumbManager,
     events: &mut PaneEvents,
     side: PaneSide,
     any_other_modal_open: bool,
@@ -1712,7 +1757,19 @@ fn render_expanded_pane(
     let (idx, total) = pane.media_position_info();
     let idx_display = format!("{} / {}", idx.max(1), total.max(idx.max(1)));
 
+    image_manager.ensure_requested(&entry);
+    if image_manager.is_ready(&entry.source) {
+        prefetch_pane_neighbors(pane, image_manager);
+    }
+
     let metadata = image_manager.request_or_get_metadata(&entry).cloned();
+    let fallback_thumb = thumb_manager
+        .get_ready_texture(&entry.source)
+        .map(|t| (t.id(), t.size_vec2()))
+        .or_else(|| match thumb_manager.request_or_get(&entry) {
+            ThumbStatus::Ready(t) => Some((t.id(), t.size_vec2())),
+            _ => None,
+        });
     let full_status = image_manager.request_or_get(&entry);
 
     let chrome = crate::ui::viewer::ViewerChromeOptions {
@@ -1727,7 +1784,7 @@ fn render_expanded_pane(
         &mut pane.viewer_state,
         Some(&entry),
         full_status,
-        None,
+        fallback_thumb,
         metadata.as_ref(),
         &chrome,
     );
