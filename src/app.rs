@@ -9,6 +9,7 @@ use crate::config::{
     config_file_path, save_config, AppConfig, AppMode, FILE_LIST_FONT_SIZE_MAX,
     FILE_LIST_FONT_SIZE_MIN,
 };
+use crate::dir_watcher::DirWatcher;
 use crate::dual_filer::{DualFilerDialog, DualFilerState, FilerRow, PaneSide};
 use crate::ui::about_dialog::render_about_dialog;
 use crate::ui::dual_filer::DualFilerUiAction;
@@ -120,6 +121,12 @@ pub struct XiVaViewApp {
     pub dual_filer: DualFilerState,
     /// Optional automated screenshot capture target (`XIVAVIEW_SCREENSHOT_OUT`).
     auto_screenshot: Option<(PathBuf, std::time::Instant, bool)>,
+    /// Native OS watcher for the active folder in Viewer Mode.
+    viewer_watcher: DirWatcher,
+    /// Native OS watcher for the left pane folder in Dual-Pane Filer Mode.
+    dual_left_watcher: DirWatcher,
+    /// Native OS watcher for the right pane folder in Dual-Pane Filer Mode.
+    dual_right_watcher: DirWatcher,
 }
 
 impl XiVaViewApp {
@@ -157,7 +164,7 @@ impl XiVaViewApp {
             detached_pos: None,
             last_grid_columns: 1,
             thumb_manager: ThumbManager::new(ctx.clone()),
-            image_manager: ImageManager::new(ctx),
+            image_manager: ImageManager::new(ctx.clone()),
             main_viewer_state: ViewerState::default(),
             detached_viewer_state: ViewerState::default(),
             file_dialog: FileDialogState::None,
@@ -171,6 +178,9 @@ impl XiVaViewApp {
             auto_screenshot: std::env::var_os("XIVAVIEW_SCREENSHOT_OUT")
                 .filter(|v| !v.is_empty())
                 .map(|v| (PathBuf::from(v), std::time::Instant::now(), false)),
+            viewer_watcher: DirWatcher::new(ctx.clone()),
+            dual_left_watcher: DirWatcher::new(ctx.clone()),
+            dual_right_watcher: DirWatcher::new(ctx),
         };
 
         if let Some(location) = initial_location {
@@ -2213,6 +2223,7 @@ impl XiVaViewApp {
 
 impl eframe::App for XiVaViewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_and_poll_dir_watchers();
         self.thumb_manager.poll_results(ctx);
         self.image_manager.poll_results(ctx);
         self.capture_window_size(ctx);
@@ -2240,6 +2251,102 @@ impl eframe::App for XiVaViewApp {
 }
 
 impl XiVaViewApp {
+    /// Keeps native directory watchers aligned with the currently visible folders
+    /// and silently refreshes lists when external file changes arrive.
+    fn sync_and_poll_dir_watchers(&mut self) {
+        match self.config.app_mode {
+            AppMode::Viewer => {
+                let folder = match &self.current_location {
+                    Some(BrowseLocation::Folder(p)) => Some(p.clone()),
+                    _ => None,
+                };
+                self.viewer_watcher.set_path(folder);
+                self.dual_left_watcher.set_path(None);
+                self.dual_right_watcher.set_path(None);
+
+                if self.viewer_watcher.take_dirty() {
+                    self.reload_current_folder_silently();
+                }
+            }
+            AppMode::DualFiler => {
+                self.viewer_watcher.set_path(None);
+                let left_dir = self
+                    .dual_filer
+                    .left
+                    .current_folder_path()
+                    .map(|p| p.to_path_buf());
+                let right_dir = self
+                    .dual_filer
+                    .right
+                    .current_folder_path()
+                    .map(|p| p.to_path_buf());
+                self.dual_left_watcher.set_path(left_dir);
+                self.dual_right_watcher.set_path(right_dir);
+
+                if self.dual_left_watcher.take_dirty() {
+                    let _ = self.dual_filer.left.refresh();
+                }
+                if self.dual_right_watcher.take_dirty() {
+                    let _ = self.dual_filer.right.refresh();
+                }
+            }
+        }
+    }
+
+    /// Re-scans the current Viewer Mode folder without disrupting open viewers
+    /// or discarding cached textures/thumbnails.
+    fn reload_current_folder_silently(&mut self) {
+        let Some(BrowseLocation::Folder(dir)) = self.current_location.clone() else {
+            return;
+        };
+        let Ok(mut entries) = list_folder_media(&dir) else {
+            return;
+        };
+        sort_entries(
+            &mut entries,
+            self.config.sort_key,
+            self.config.sort_order,
+        );
+        if entries == self.entries {
+            return;
+        }
+
+        let keep_path = self
+            .selected_entry()
+            .and_then(|e| e.source.as_file_path())
+            .map(|p| p.to_path_buf());
+        let fallback_pos = self.selected_filtered_pos;
+
+        self.tree_state.invalidate_dir(&dir);
+        self.entries = entries;
+        self.apply_filter();
+
+        if self.filtered_indices.is_empty() {
+            self.selected_filtered_pos = None;
+            self.in_window_viewer = false;
+            self.close_detached_viewer();
+            return;
+        }
+
+        let new_pos = keep_path
+            .as_deref()
+            .and_then(|target| {
+                self.filtered_indices.iter().position(|&idx| {
+                    self.entries
+                        .get(idx)
+                        .and_then(|e| e.source.as_file_path())
+                        .is_some_and(|p| {
+                            p.to_string_lossy()
+                                .eq_ignore_ascii_case(&target.to_string_lossy())
+                        })
+                })
+            })
+            .or_else(|| fallback_pos.map(|p| p.min(self.filtered_indices.len() - 1)))
+            .or(Some(0));
+
+        self.selected_filtered_pos = new_pos;
+    }
+
     fn handle_auto_screenshot(&mut self, ctx: &egui::Context) {
         let Some((out_path, started_at, requested)) = self.auto_screenshot.as_mut() else {
             return;

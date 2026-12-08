@@ -252,21 +252,29 @@ impl FilerPaneState {
         self.navigate_to(parent, true)
     }
 
-    /// Re-reads the current location, preserving the cursor on the same
-    /// named row when it still exists.
+    /// Re-reads the current location, preserving the cursor, selection, and
+    /// expanded viewer state when items still exist.
     pub fn refresh(&mut self) -> Result<(), String> {
         let Some(loc) = self.location.clone() else {
             return Ok(());
         };
 
+        let keep_expanded = self.expanded_viewer;
         let keep_name = self
             .cursor_row()
             .filter(|row| !row.is_parent())
             .map(|row| row.display_name().to_string());
+        let keep_selected_names: HashSet<String> = self
+            .selected_rows
+            .iter()
+            .filter_map(|&ri| self.rows.get(ri))
+            .filter(|row| !row.is_parent())
+            .map(|row| row.display_name().to_string())
+            .collect();
 
         let rows_before = std::mem::take(&mut self.rows);
         let filtered_before = std::mem::take(&mut self.filtered_indices);
-        // Rebuild via navigate_to, then re-match.
+        // Rebuild via navigate_to, then restore selection & view state.
         self.navigate_to(loc, false)?;
         let _ = (rows_before, filtered_before);
 
@@ -278,6 +286,21 @@ impl FilerPaneState {
             {
                 self.cursor_pos = Some(pos);
             }
+        }
+
+        if !keep_selected_names.is_empty() {
+            self.selected_rows.clear();
+            for &ri in &self.filtered_indices {
+                if let Some(row) = self.rows.get(ri) {
+                    if !row.is_parent() && keep_selected_names.contains(row.display_name()) {
+                        self.selected_rows.insert(ri);
+                    }
+                }
+            }
+        }
+
+        if keep_expanded && self.cursor_media_entry().is_some() {
+            self.expanded_viewer = true;
         }
 
         self.pending_scroll_to_cursor = false;
