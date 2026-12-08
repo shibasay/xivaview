@@ -5,7 +5,7 @@ edition = "2024"
 description = "Lightweight native Windows image browser and viewer"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 egui = "0.31"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

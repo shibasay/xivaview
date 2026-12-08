@@ -2242,7 +2242,7 @@ impl eframe::App for XiVaViewApp {
         self.handle_auto_screenshot(ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         if self.auto_screenshot.is_none() {
             self.sync_dual_filer_paths_to_config();
             let _ = save_config(&self.config);
