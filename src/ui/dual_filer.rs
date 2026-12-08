@@ -58,6 +58,8 @@ pub enum DualFilerUiAction {
     OpenSettings,
     /// Show the help dialog.
     ShowHelp,
+    /// Show the About dialog.
+    ShowAbout,
 }
 
 /// Commands dispatched onto a specific pane's state.
@@ -293,7 +295,7 @@ fn render_top_bar(
     let row_h = 34.0;
     let (full_rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
-    let center_w = 148.0;
+    let center_w = 188.0;
     let half_w = ((full_rect.width() - center_w - SPACING * 2.0) / 2.0).max(120.0);
 
     let left_rect = egui::Rect::from_min_max(
@@ -335,6 +337,9 @@ fn render_top_bar(
             }
             if icon_button(ui, Icon::HelpCircle, "ヘルプ (F1)").clicked() {
                 actions.push(DualFilerUiAction::ShowHelp);
+            }
+            if icon_button(ui, Icon::Info, "XiVaView について (About)").clicked() {
+                actions.push(DualFilerUiAction::ShowAbout);
             }
             ui.separator();
         },

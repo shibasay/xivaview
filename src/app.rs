@@ -10,6 +10,7 @@ use crate::config::{
     FILE_LIST_FONT_SIZE_MIN,
 };
 use crate::dual_filer::{DualFilerDialog, DualFilerState, FilerRow, PaneSide};
+use crate::ui::about_dialog::render_about_dialog;
 use crate::ui::dual_filer::DualFilerUiAction;
 use crate::file_ops::{
     copy_bytes_to_dir, copy_file_to_dir, move_file_to_dir, move_to_recycle_bin,
@@ -105,6 +106,8 @@ pub struct XiVaViewApp {
     pub clipboard: Option<FileClipboard>,
     /// Whether the keyboard shortcut help overlay is currently displayed.
     pub show_help_dialog: bool,
+    /// Whether the "About XiVaView" modal dialog is currently displayed.
+    pub show_about_dialog: bool,
     /// Modal dialog state for application settings (`設定` / `Ctrl+,`).
     pub settings_dialog: SettingsDialogState,
     /// One-shot request to focus the toolbar filter input (`Ctrl+F`).
@@ -160,6 +163,7 @@ impl XiVaViewApp {
             file_dialog: FileDialogState::None,
             clipboard: None,
             show_help_dialog: false,
+            show_about_dialog: false,
             settings_dialog: SettingsDialogState::default(),
             focus_filter: false,
             pending_scroll_to_selection: false,
@@ -930,6 +934,7 @@ impl XiVaViewApp {
     fn any_modal_open(&self) -> bool {
         self.file_dialog.is_open()
             || self.show_help_dialog
+            || self.show_about_dialog
             || self.settings_dialog.is_open()
             || !matches!(self.dual_filer.dialog, DualFilerDialog::None)
     }
@@ -1171,7 +1176,13 @@ impl XiVaViewApp {
                 }
                 ToolbarAction::ShowHelp => {
                     self.settings_dialog.close();
+                    self.show_about_dialog = false;
                     self.show_help_dialog = !self.show_help_dialog;
+                }
+                ToolbarAction::ShowAbout => {
+                    self.settings_dialog.close();
+                    self.show_help_dialog = false;
+                    self.show_about_dialog = !self.show_about_dialog;
                 }
                 ToolbarAction::CopySelected => {
                     if let Some(pos) = self.selected_filtered_pos {
@@ -1223,6 +1234,7 @@ impl XiVaViewApp {
         let dialog_open = !matches!(self.dual_filer.dialog, DualFilerDialog::None);
         if ctx.wants_keyboard_input()
             || self.show_help_dialog
+            || self.show_about_dialog
             || self.settings_dialog.is_open()
             || dialog_open
         {
@@ -1687,6 +1699,7 @@ impl XiVaViewApp {
         }
 
         render_help_dialog(ctx, &mut self.show_help_dialog);
+        render_about_dialog(ctx, &mut self.show_about_dialog);
 
         let config_path = config_file_path();
         let settings_ctx = SettingsDialogContext {
@@ -1742,7 +1755,8 @@ impl XiVaViewApp {
 
     /// Renders Dual-Pane Filer Mode and processes its UI actions.
     fn render_dual_filer_mode_ui(&mut self, ctx: &egui::Context) {
-        let any_other_modal_open = self.show_help_dialog || self.settings_dialog.is_open();
+        let any_other_modal_open =
+            self.show_help_dialog || self.show_about_dialog || self.settings_dialog.is_open();
         let actions = crate::ui::dual_filer::render_dual_filer_ui(
             ctx,
             &mut self.dual_filer,
@@ -1776,10 +1790,17 @@ impl XiVaViewApp {
                 }
                 DualFilerUiAction::OpenSettings => {
                     self.show_help_dialog = false;
+                    self.show_about_dialog = false;
                     self.settings_dialog.open(&self.config);
                 }
                 DualFilerUiAction::ShowHelp => {
+                    self.show_about_dialog = false;
                     self.show_help_dialog = true;
+                }
+                DualFilerUiAction::ShowAbout => {
+                    self.show_help_dialog = false;
+                    self.settings_dialog.close();
+                    self.show_about_dialog = true;
                 }
             }
         }

@@ -31,6 +31,8 @@ pub enum ToolbarAction {
     ToggleRightPane,
     /// Open the keyboard shortcut & help overlay (`F1` / `?`).
     ShowHelp,
+    /// Open the About dialog (app icon & version info).
+    ShowAbout,
     /// Copy selected file to internal clipboard (`Ctrl+C`).
     CopySelected,
     /// Cut (prepare move) selected file to internal clipboard (`Ctrl+X`).
@@ -275,6 +277,10 @@ pub fn render_toolbar(
         .clicked()
         {
             actions.push(ToolbarAction::ShowHelp);
+        }
+
+        if icon_button(ui, Icon::Info, "XiVaView について (About)").clicked() {
+            actions.push(ToolbarAction::ShowAbout);
         }
     });
 

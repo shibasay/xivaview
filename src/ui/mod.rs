@@ -1,5 +1,6 @@
 //! UI modules for `XiVaView`.
 
+pub mod about_dialog;
 pub mod file_dialogs;
 pub mod file_list;
 pub mod folder_tree;

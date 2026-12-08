@@ -21,11 +21,16 @@ fn main() -> eframe::Result<()> {
 
     let cfg = config::load_config();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([cfg.window_width, cfg.window_height])
+        .with_min_inner_size([640.0, 480.0])
+        .with_title("XiVaView");
+    if let Some(icon) = ui::icons::load_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([cfg.window_width, cfg.window_height])
-            .with_min_inner_size([640.0, 480.0])
-            .with_title("XiVaView"),
+        viewport,
         ..Default::default()
     };
 

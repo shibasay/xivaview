@@ -475,6 +475,78 @@ fn icon_text_button_ex(
     response
 }
 
+/// Embedded SVG source for the `XiVaView` application icon.
+const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/icon.svg");
+
+/// Rasterizes the embedded application SVG icon into straight RGBA8 pixels (`px × px`).
+pub fn rasterize_app_icon_rgba(px: u32) -> Result<Vec<u8>, String> {
+    let tree = resvg::usvg::Tree::from_data(APP_ICON_SVG, &resvg::usvg::Options::default())
+        .map_err(|e| format!("App icon SVG parse failed: {}", e))?;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)
+        .ok_or_else(|| "App icon pixmap allocation failed".to_string())?;
+
+    let size = tree.size();
+    let sx = px as f32 / size.width().max(1.0);
+    let sy = px as f32 / size.height().max(1.0);
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+
+    let mut out = Vec::with_capacity((px * px * 4) as usize);
+    for chunk in pixmap.data().chunks_exact(4) {
+        let a = chunk[3];
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(chunk);
+        } else {
+            let a32 = a as u32;
+            let unpremul = |c: u8| -> u8 { ((c as u32 * 255 + a32 / 2) / a32).min(255) as u8 };
+            out.push(unpremul(chunk[0]));
+            out.push(unpremul(chunk[1]));
+            out.push(unpremul(chunk[2]));
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// Builds the window / taskbar icon (`egui::IconData`) for `eframe::ViewportBuilder`.
+pub fn load_window_icon() -> Option<egui::IconData> {
+    let px = 64u32;
+    let rgba = rasterize_app_icon_rgba(px).ok()?;
+    Some(egui::IconData {
+        rgba,
+        width: px,
+        height: px,
+    })
+}
+
+/// Retrieves (or lazily rasterizes at 256×256 and caches) the high-DPI GPU
+/// texture for the `XiVaView` application icon (used in the About dialog).
+pub fn app_icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let cache_id = egui::Id::new("xivaview_app_icon_256_cache");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(cache_id)) {
+        return handle;
+    }
+
+    let px = 256u32;
+    let image = match rasterize_app_icon_rgba(px) {
+        Ok(rgba) => egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &rgba),
+        Err(_) => egui::ColorImage::new([1, 1], Color32::TRANSPARENT),
+    };
+    let handle = ctx.load_texture(
+        "xivaview_app_icon_256",
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+    handle
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +563,67 @@ mod tests {
                 icon
             );
         }
+    }
+
+    #[test]
+    fn app_icon_rasterizes_cleanly() {
+        let icon = load_window_icon().expect("load_window_icon should succeed");
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    #[ignore = "utility to regenerate assets/icon.ico from assets/icon.svg"]
+    fn generate_app_icon_ico() {
+        let sizes: &[u32] = &[16, 24, 32, 48, 64, 128, 256];
+        let mut pngs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+
+        for &px in sizes {
+            let rgba = rasterize_app_icon_rgba(px).expect("rasterize app icon");
+            let mut png_bytes = Vec::new();
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            image::write_buffer_with_format(
+                &mut cursor,
+                &rgba,
+                px,
+                px,
+                image::ColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+            pngs.push((px, png_bytes));
+        }
+
+        // Standard Windows ICO header + PNG-encoded entries.
+        let count = pngs.len() as u16;
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // type = ICON
+        ico.extend_from_slice(&count.to_le_bytes());
+
+        let mut offset = 6u32 + 16u32 * (count as u32);
+        for (px, data) in &pngs {
+            let dim: u8 = if *px >= 256 { 0 } else { *px as u8 };
+            ico.push(dim); // width (0 means 256)
+            ico.push(dim); // height
+            ico.push(0); // color count
+            ico.push(0); // reserved
+            ico.extend_from_slice(&1u16.to_le_bytes()); // color planes
+            ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+            ico.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            ico.extend_from_slice(&offset.to_le_bytes());
+            offset += data.len() as u32;
+        }
+        for (_, data) in &pngs {
+            ico.extend_from_slice(data);
+        }
+
+        let ico_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("icon.ico");
+        std::fs::write(&ico_path, ico).expect("write assets/icon.ico");
     }
 
     #[test]
