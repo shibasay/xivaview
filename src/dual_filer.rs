@@ -352,8 +352,27 @@ impl FilerPaneState {
     }
 
     /// Re-sorts the [`FilerRow::Media`] rows in place (keeping `ParentDir`
-    /// first and `SubFolder` rows ahead of media), then re-applies the filter.
+    /// first and `SubFolder` rows ahead of media), then re-applies the filter
+    /// while preserving selection, cursor, and range-selection anchor.
     pub fn apply_sort(&mut self) {
+        let keep_cursor_name = self
+            .cursor_row()
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string());
+        let keep_anchor_name = self
+            .selection_anchor
+            .and_then(|p| self.filtered_indices.get(p))
+            .and_then(|&ri| self.rows.get(ri))
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string());
+        let keep_selected_names: HashSet<String> = self
+            .selected_rows
+            .iter()
+            .filter_map(|&ri| self.rows.get(ri))
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string())
+            .collect();
+
         let mut media: Vec<MediaEntry> = Vec::new();
         let mut rest: Vec<FilerRow> = Vec::new();
 
@@ -368,6 +387,31 @@ impl FilerPaneState {
         rest.extend(media.into_iter().map(FilerRow::Media));
         self.rows = rest;
         self.apply_filter();
+
+        self.selected_rows.clear();
+        if !keep_selected_names.is_empty() {
+            for (ri, row) in self.rows.iter().enumerate() {
+                if !row.is_parent() && keep_selected_names.contains(row.display_name()) {
+                    self.selected_rows.insert(ri);
+                }
+            }
+        }
+
+        if let Some(name) = keep_cursor_name {
+            if let Some(pos) = self
+                .filtered_indices
+                .iter()
+                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
+            {
+                self.cursor_pos = Some(pos);
+            }
+        }
+
+        self.selection_anchor = keep_anchor_name.and_then(|name| {
+            self.filtered_indices
+                .iter()
+                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
+        });
     }
 
     /// Recomputes [`Self::filtered_indices`] from [`Self::filter_query`].
@@ -1458,5 +1502,53 @@ mod tests {
             state.pane(PaneSide::Left).selected_file_paths(),
             vec![dir.join("a.png")]
         );
+    }
+
+    #[test]
+    fn apply_sort_preserves_selection_cursor_and_anchor() {
+        let g = TempDirGuard::new("sort_preserve");
+        let dir = g.root();
+
+        fs::write(dir.join("alpha.png"), b"1").unwrap();
+        fs::write(dir.join("beta.png"), b"12345").unwrap();
+        fs::write(dir.join("gamma.png"), b"123").unwrap();
+
+        let mut pane = FilerPaneState::new();
+        pane.navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .unwrap();
+
+        let pos_of = |pane: &FilerPaneState, name: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(name))
+                .expect("対象行が見つかりません")
+        };
+
+        let p_alpha = pos_of(&pane, "alpha.png");
+        let p_gamma = pos_of(&pane, "gamma.png");
+        pane.select_single(p_alpha);
+        pane.toggle_select(p_gamma);
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("gamma.png"));
+
+        // Reverse sort order by Name Desc.
+        pane.sort_key = SortKey::Name;
+        pane.sort_order = SortOrder::Desc;
+        pane.apply_sort();
+
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("gamma.png"));
+        let anchor_name = pane
+            .selection_anchor
+            .and_then(|p| pane.filtered_indices.get(p))
+            .and_then(|&ri| pane.rows.get(ri))
+            .map(|r| r.display_name());
+        assert_eq!(anchor_name, Some("gamma.png"));
+
+        let mut selected: Vec<String> = pane
+            .selected_file_paths()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        selected.sort();
+        assert_eq!(selected, vec!["alpha.png", "gamma.png"]);
     }
 }
