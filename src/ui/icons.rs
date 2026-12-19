@@ -304,14 +304,14 @@ fn monochrome_colors(
         } else {
             Color32::from_gray(62)
         };
-        let stroke = Stroke::new(1.0, Color32::from_gray(120));
+        let stroke = Stroke::new(1.0_f32, Color32::from_gray(120));
         return (bg, stroke, Color32::WHITE);
     }
 
     if pressed {
         return (
             Color32::from_gray(72),
-            Stroke::new(1.0, Color32::from_gray(105)),
+            Stroke::new(1.0_f32, Color32::from_gray(105)),
             Color32::WHITE,
         );
     }
@@ -319,7 +319,7 @@ fn monochrome_colors(
     if hovered {
         return (
             Color32::from_gray(54),
-            Stroke::new(1.0, Color32::from_gray(88)),
+            Stroke::new(1.0_f32, Color32::from_gray(88)),
             Color32::from_gray(246),
         );
     }
@@ -330,7 +330,7 @@ fn monochrome_colors(
         Color32::TRANSPARENT
     };
     let stroke = if framed {
-        Stroke::new(1.0, Color32::from_gray(62))
+        Stroke::new(1.0_f32, Color32::from_gray(62))
     } else {
         Stroke::NONE
     };

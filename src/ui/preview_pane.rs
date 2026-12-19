@@ -90,7 +90,7 @@ fn render_preview_card(
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, CARD_BORDER),
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
         egui::StrokeKind::Inside,
     );
 

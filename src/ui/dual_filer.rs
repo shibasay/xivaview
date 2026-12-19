@@ -525,9 +525,9 @@ fn render_pane_side(
 
     // Active-pane accent border.
     let border = if is_active {
-        egui::Stroke::new(1.5, ACTIVE_ACCENT)
+        egui::Stroke::new(1.5_f32, ACTIVE_ACCENT)
     } else {
-        egui::Stroke::new(1.0, Color32::from_gray(58))
+        egui::Stroke::new(1.0_f32, Color32::from_gray(58))
     };
     ui.painter()
         .rect_stroke(pane_rect, egui::CornerRadius::same(4), border, egui::StrokeKind::Inside);
@@ -697,7 +697,7 @@ fn render_vertical_splitter(ui: &mut egui::Ui, id_salt: &str, rect: egui::Rect) 
     let x = rect.center().x;
     ui.painter().line_segment(
         [egui::pos2(x, rect.top() + 4.0), egui::pos2(x, rect.bottom() - 4.0)],
-        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0 }, line_color),
+        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0_f32 }, line_color),
     );
     if resp.dragged() {
         resp.drag_delta().x
@@ -722,7 +722,7 @@ fn render_horizontal_splitter(ui: &mut egui::Ui, id_salt: &str, rect: egui::Rect
     let y = rect.center().y;
     ui.painter().line_segment(
         [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
-        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0 }, line_color),
+        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0_f32 }, line_color),
     );
     if resp.dragged() {
         resp.drag_delta().y
@@ -891,7 +891,7 @@ fn render_inner_column(
         child.painter().rect_stroke(
             list_rect.shrink(1.0),
             egui::CornerRadius::same(4),
-            egui::Stroke::new(2.0, ACTIVE_ACCENT),
+            egui::Stroke::new(2.0_f32, ACTIVE_ACCENT),
             egui::StrokeKind::Inside,
         );
     }
@@ -922,7 +922,7 @@ fn render_preview_card(
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, CARD_BORDER),
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -1038,7 +1038,7 @@ fn render_favorites_and_drives(
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(4),
-        egui::Stroke::new(1.0, CARD_BORDER),
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -1280,7 +1280,7 @@ fn render_row(
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
-            egui::Stroke::new(1.0, ACTIVE_ACCENT.linear_multiply(0.75)),
+            egui::Stroke::new(1.0_f32, ACTIVE_ACCENT.linear_multiply(0.75)),
             egui::StrokeKind::Inside,
         );
     }
@@ -1553,7 +1553,7 @@ fn render_center_bar(
     ui.painter().rect_stroke(
         pane_rect,
         egui::CornerRadius::same(4),
-        egui::Stroke::new(1.0, Color32::from_gray(52)),
+        egui::Stroke::new(1.0_f32, Color32::from_gray(52)),
         egui::StrokeKind::Inside,
     );
 
@@ -1681,7 +1681,7 @@ fn render_center_bar(
                     has_selection,
                     egui::Button::new(egui::RichText::new("Del").color(WARN_RED))
                         .min_size(btn_size)
-                        .stroke(egui::Stroke::new(1.2, WARN_RED)),
+                        .stroke(egui::Stroke::new(1.2_f32, WARN_RED)),
                 )
                 .on_hover_text("ゴミ箱へ移動 (Del)\n※ Shift+クリックで完全削除");
             if del.clicked() {
@@ -1894,7 +1894,7 @@ fn handle_drag_drop(
                 } else {
                     Color32::from_rgb(28, 60, 120)
                 })
-                .stroke(egui::Stroke::new(1.0, ACTIVE_ACCENT))
+                .stroke(egui::Stroke::new(1.0_f32, ACTIVE_ACCENT))
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(badge_text).color(Color32::WHITE));
                 });

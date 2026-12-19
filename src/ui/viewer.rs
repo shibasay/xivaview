@@ -734,7 +734,7 @@ pub fn render_viewer(
         painter.rect_stroke(
             hud_rect,
             egui::CornerRadius::same(6),
-            egui::Stroke::new(1.0, HUD_BORDER),
+            egui::Stroke::new(1.0_f32, HUD_BORDER),
             egui::StrokeKind::Inside,
         );
 
@@ -775,7 +775,7 @@ pub fn render_viewer(
             painter.rect_stroke(
                 toast_rect,
                 egui::CornerRadius::same(6),
-                egui::Stroke::new(1.0, Color32::from_rgb(70, 195, 130)),
+                egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 195, 130)),
                 egui::StrokeKind::Inside,
             );
             painter.text(
