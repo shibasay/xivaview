@@ -2101,6 +2101,109 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
             }
         }
 
+        DualFilerDialog::ConfirmConflict(pending) => {
+            let mut rename_input = pending.rename_input.clone();
+            let mut apply_to_all = pending.apply_to_all;
+            let mut err = pending.error.clone();
+            let mut chosen: Option<crate::file_ops::ConflictResolution> = None;
+            let mut cancelled = false;
+
+            let verb = if pending.is_move { "移動" } else { "コピー" };
+            let file_name = pending
+                .current_src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| pending.current_src.display().to_string());
+            let same_path = crate::file_ops::is_same_path_ci(
+                &pending.current_src,
+                &pending.conflict_dest,
+            );
+            let remaining_count = pending.remaining.len();
+
+            egui::Window::new(format!("同名項目の確認 ({})", verb))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label(format!(
+                        "{}先に同名の項目が既に存在します:",
+                        verb
+                    ));
+                    ui.label(egui::RichText::new(&file_name).strong());
+                    ui.label(
+                        egui::RichText::new(pending.dest_dir.display().to_string())
+                            .small()
+                            .color(MUTED_TEXT),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.label("リネーム後の名前:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut rename_input).desired_width(320.0),
+                    );
+                    if resp.changed() {
+                        err = None;
+                    }
+
+                    if remaining_count > 0 {
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut apply_to_all,
+                            format!(
+                                "以降の重複にも同じ操作を適用（残り {} 件）",
+                                remaining_count
+                            ),
+                        );
+                    }
+
+                    if let Some(msg) = err.as_deref() {
+                        ui.add_space(4.0);
+                        ui.colored_label(Color32::LIGHT_RED, msg);
+                    }
+
+                    ui.add_space(8.0);
+                    let cancel_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.horizontal(|ui| {
+                        let overwrite_btn = ui
+                            .add_enabled(
+                                !same_path,
+                                egui::Button::new("上書き"),
+                            )
+                            .on_disabled_hover_text("同一ファイルには上書きできません");
+                        if overwrite_btn.clicked() {
+                            chosen = Some(crate::file_ops::ConflictResolution::Overwrite);
+                        }
+                        if ui.button("リネーム").clicked() {
+                            chosen = Some(crate::file_ops::ConflictResolution::RenameTo(
+                                rename_input.clone(),
+                            ));
+                        }
+                        if ui.button("スキップ").clicked() {
+                            chosen = Some(crate::file_ops::ConflictResolution::Skip);
+                        }
+                        if ui.button("キャンセル (Esc)").clicked() || cancel_key {
+                            cancelled = true;
+                        }
+                    });
+                });
+
+            if let Some(resolution) = chosen {
+                if let DualFilerDialog::ConfirmConflict(ref mut p) = state.dialog {
+                    p.rename_input = rename_input;
+                    p.apply_to_all = apply_to_all;
+                    p.error = err;
+                }
+                state.resolve_transfer_conflict(resolution, apply_to_all);
+            } else if cancelled {
+                state.cancel_transfer_conflict();
+            } else if let DualFilerDialog::ConfirmConflict(ref mut p) = state.dialog {
+                p.rename_input = rename_input;
+                p.apply_to_all = apply_to_all;
+                p.error = err;
+            }
+        }
+
         DualFilerDialog::None => {}
     }
 }

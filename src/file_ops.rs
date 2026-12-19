@@ -452,6 +452,290 @@ pub fn move_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String>
     Ok(dst)
 }
 
+/// Strategy for handling a name collision during copy or move operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// Replace the existing destination entry with the source entry.
+    Overwrite,
+    /// Save under an automatic non-colliding numbered name (e.g. `name (1).ext`).
+    AutoRename,
+    /// Save under a specific user-supplied filename inside the destination folder.
+    RenameTo(String),
+    /// Do not copy or move this entry.
+    Skip,
+}
+
+/// Returns `Some(existing_dest_path)` when transferring `src` into `dest_dir`
+/// would collide with an already-existing entry of the same name.
+pub fn check_transfer_conflict(src: &Path, dest_dir: &Path) -> Option<PathBuf> {
+    let file_name = src.file_name()?;
+    let candidate = dest_dir.join(file_name);
+    candidate.exists().then_some(candidate)
+}
+
+/// Suggests a non-colliding filename (e.g. `"photo (1).png"`) for `src` inside
+/// `dest_dir`.
+pub fn suggest_unique_filename(src: &Path, dest_dir: &Path) -> String {
+    let base = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    unique_dest_path(dest_dir, base)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// Returns `true` when `a` and `b` refer to the same path (case-insensitively).
+pub fn is_same_path_ci(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    a.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+}
+
+/// Copies a file or directory `src` into `dest_dir` using `resolution` when a
+/// same-named entry already exists. Returns `Ok(None)` when skipped.
+pub fn copy_entry_with_resolution(
+    src: &Path,
+    dest_dir: &Path,
+    resolution: &ConflictResolution,
+) -> Result<Option<PathBuf>, String> {
+    match resolution {
+        ConflictResolution::Skip => Ok(None),
+        ConflictResolution::AutoRename => copy_entry_to_dir(src, dest_dir).map(Some),
+        ConflictResolution::RenameTo(new_name) => {
+            let validated = validate_new_filename(new_name)?;
+            if !src.exists() {
+                return Err(format!("コピー元が見つかりません: {}", src.display()));
+            }
+            if !dest_dir.is_dir() {
+                return Err(format!(
+                    "コピー先フォルダが存在しません: {}",
+                    dest_dir.display()
+                ));
+            }
+            let target = dest_dir.join(&validated);
+            if target.exists() {
+                return Err(format!(
+                    "同名のファイルまたはフォルダが既に存在します: {}",
+                    validated
+                ));
+            }
+            if src.is_file() {
+                std::fs::copy(src, &target)
+                    .map_err(|e| format!("コピーに失敗しました: {}", e))?;
+                Ok(Some(target))
+            } else if src.is_dir() {
+                if is_same_or_descendant_dir(src, dest_dir) {
+                    return Err("フォルダを自分自身の配下へコピーすることはできません".to_string());
+                }
+                if let Err(err) = copy_dir_recursive(src, &target) {
+                    let _ = std::fs::remove_dir_all(&target);
+                    return Err(err);
+                }
+                Ok(Some(target))
+            } else {
+                Err(format!("コピー元が見つかりません: {}", src.display()))
+            }
+        }
+        ConflictResolution::Overwrite => {
+            if !src.exists() {
+                return Err(format!("コピー元が見つかりません: {}", src.display()));
+            }
+            if !dest_dir.is_dir() {
+                return Err(format!(
+                    "コピー先フォルダが存在しません: {}",
+                    dest_dir.display()
+                ));
+            }
+            let name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "ファイル名の取得に失敗しました".to_string())?;
+            let target = dest_dir.join(name);
+            if is_same_path_ci(src, &target) {
+                return Err("同一ファイルへ上書きコピーすることはできません".to_string());
+            }
+
+            if src.is_file() {
+                if target.is_dir() {
+                    return Err(format!(
+                        "同名のフォルダが存在するためファイルで上書きできません: {}",
+                        name
+                    ));
+                }
+                std::fs::copy(src, &target)
+                    .map_err(|e| format!("上書きコピーに失敗しました: {}", e))?;
+                Ok(Some(target))
+            } else if src.is_dir() {
+                if is_same_or_descendant_dir(src, dest_dir) {
+                    return Err("フォルダを自分自身の配下へコピーすることはできません".to_string());
+                }
+                if target.is_file() {
+                    return Err(format!(
+                        "同名のファイルが存在するためフォルダで上書きできません: {}",
+                        name
+                    ));
+                }
+                if target.is_dir() {
+                    std::fs::remove_dir_all(&target)
+                        .map_err(|e| format!("既存フォルダの削除に失敗しました: {}", e))?;
+                }
+                if let Err(err) = copy_dir_recursive(src, &target) {
+                    let _ = std::fs::remove_dir_all(&target);
+                    return Err(err);
+                }
+                Ok(Some(target))
+            } else {
+                Err(format!("コピー元が見つかりません: {}", src.display()))
+            }
+        }
+    }
+}
+
+/// Moves a file or directory `src` into `dest_dir` using `resolution` when a
+/// same-named entry already exists. Returns `Ok(None)` when skipped.
+pub fn move_entry_with_resolution(
+    src: &Path,
+    dest_dir: &Path,
+    resolution: &ConflictResolution,
+) -> Result<Option<PathBuf>, String> {
+    match resolution {
+        ConflictResolution::Skip => Ok(None),
+        ConflictResolution::AutoRename => move_entry_to_dir(src, dest_dir).map(Some),
+        ConflictResolution::RenameTo(new_name) => {
+            let validated = validate_new_filename(new_name)?;
+            if !src.exists() {
+                return Err(format!("移動元が見つかりません: {}", src.display()));
+            }
+            if !dest_dir.is_dir() {
+                return Err(format!(
+                    "移動先フォルダが存在しません: {}",
+                    dest_dir.display()
+                ));
+            }
+            if src.is_dir() && is_same_or_descendant_dir(src, dest_dir) {
+                return Err("フォルダを自分自身の配下へ移動することはできません".to_string());
+            }
+            let target = dest_dir.join(&validated);
+            if target.exists() {
+                return Err(format!(
+                    "同名のファイルまたはフォルダが既に存在します: {}",
+                    validated
+                ));
+            }
+
+            if std::fs::rename(src, &target).is_ok() {
+                return Ok(Some(target));
+            }
+
+            if src.is_file() {
+                if let Err(e) = std::fs::copy(src, &target) {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("移動(コピー)に失敗しました: {}", e));
+                }
+                if let Err(e) = std::fs::remove_file(src) {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("移動元の削除に失敗しました: {}", e));
+                }
+                Ok(Some(target))
+            } else {
+                if let Err(err) = copy_dir_recursive(src, &target) {
+                    let _ = std::fs::remove_dir_all(&target);
+                    return Err(format!("移動(コピー)に失敗しました: {}", err));
+                }
+                if let Err(e) = std::fs::remove_dir_all(src) {
+                    let _ = std::fs::remove_dir_all(&target);
+                    return Err(format!("移動元の削除に失敗しました: {}", e));
+                }
+                Ok(Some(target))
+            }
+        }
+        ConflictResolution::Overwrite => {
+            if !src.exists() {
+                return Err(format!("移動元が見つかりません: {}", src.display()));
+            }
+            if !dest_dir.is_dir() {
+                return Err(format!(
+                    "移動先フォルダが存在しません: {}",
+                    dest_dir.display()
+                ));
+            }
+            if let Some(parent) = src.parent() {
+                if is_same_path_ci(parent, dest_dir) {
+                    return Err("移動先が現在のフォルダと同じです".to_string());
+                }
+            }
+            let name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "ファイル名の取得に失敗しました".to_string())?;
+            let target = dest_dir.join(name);
+            if is_same_path_ci(src, &target) {
+                return Err("移動先が現在のフォルダと同じです".to_string());
+            }
+
+            if src.is_file() {
+                if target.is_dir() {
+                    return Err(format!(
+                        "同名のフォルダが存在するためファイルで上書きできません: {}",
+                        name
+                    ));
+                }
+                if target.exists() {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("既存ファイルの削除に失敗しました: {}", e))?;
+                }
+                if std::fs::rename(src, &target).is_ok() {
+                    return Ok(Some(target));
+                }
+                if let Err(e) = std::fs::copy(src, &target) {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("上書き移動に失敗しました: {}", e));
+                }
+                if let Err(e) = std::fs::remove_file(src) {
+                    return Err(format!("移動元の削除に失敗しました: {}", e));
+                }
+                Ok(Some(target))
+            } else if src.is_dir() {
+                if is_same_or_descendant_dir(src, dest_dir) {
+                    return Err("フォルダを自分自身の配下へ移動することはできません".to_string());
+                }
+                if target.is_file() {
+                    return Err(format!(
+                        "同名のファイルが存在するためフォルダで上書きできません: {}",
+                        name
+                    ));
+                }
+                if target.is_dir() {
+                    std::fs::remove_dir_all(&target)
+                        .map_err(|e| format!("既存フォルダの削除に失敗しました: {}", e))?;
+                }
+                if std::fs::rename(src, &target).is_ok() {
+                    return Ok(Some(target));
+                }
+                if let Err(err) = copy_dir_recursive(src, &target) {
+                    let _ = std::fs::remove_dir_all(&target);
+                    return Err(format!("上書き移動に失敗しました: {}", err));
+                }
+                if let Err(e) = std::fs::remove_dir_all(src) {
+                    return Err(format!("移動元の削除に失敗しました: {}", e));
+                }
+                Ok(Some(target))
+            } else {
+                Err(format!("移動元が見つかりません: {}", src.display()))
+            }
+        }
+    }
+}
+
 /// Opens a native Windows folder picker dialog.
 pub fn pick_destination_folder(initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
@@ -786,5 +1070,61 @@ mod tests {
         let moved = move_entry_to_dir(&src_dir, &dest_parent2).expect("フォルダ移動失敗");
         assert!(!src_dir.exists());
         assert_eq!(fs::read(moved.join("inner").join("b.png")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn copy_and_move_with_resolution_supports_overwrite_rename_skip() {
+        let g = TempDirGuard::new("conflict_res");
+        let root = g.root();
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("pic.png");
+        let existing = dst_dir.join("pic.png");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&existing, b"OLD").unwrap();
+
+        assert_eq!(check_transfer_conflict(&src, &dst_dir), Some(existing.clone()));
+        assert_eq!(suggest_unique_filename(&src, &dst_dir), "pic (1).png");
+
+        // Skip leaves destination untouched.
+        assert_eq!(
+            copy_entry_with_resolution(&src, &dst_dir, &ConflictResolution::Skip).unwrap(),
+            None
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"OLD");
+
+        // RenameTo rejects an already-existing name and succeeds for a fresh name.
+        assert!(copy_entry_with_resolution(
+            &src,
+            &dst_dir,
+            &ConflictResolution::RenameTo("pic.png".to_string())
+        )
+        .is_err());
+        let renamed = copy_entry_with_resolution(
+            &src,
+            &dst_dir,
+            &ConflictResolution::RenameTo("pic_alt.png".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(&renamed).unwrap(), b"NEW");
+        assert_eq!(fs::read(&existing).unwrap(), b"OLD");
+
+        // Overwrite replaces destination content.
+        copy_entry_with_resolution(&src, &dst_dir, &ConflictResolution::Overwrite)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"NEW");
+
+        // Move with Overwrite replaces destination and removes source.
+        fs::write(&src, b"MOVED").unwrap();
+        move_entry_with_resolution(&src, &dst_dir, &ConflictResolution::Overwrite)
+            .unwrap()
+            .unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"MOVED");
     }
 }

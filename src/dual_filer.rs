@@ -9,12 +9,14 @@
 // temporarily unused until the Dual-Pane Filer UI lands.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::archive;
 use crate::file_ops::{
-    copy_entry_to_dir, create_directory, create_unique_directory, move_entry_to_dir, rename_file,
+    check_transfer_conflict, copy_entry_with_resolution, create_directory, create_unique_directory,
+    is_same_path_ci, move_entry_with_resolution, rename_file, suggest_unique_filename,
+    ConflictResolution,
 };
 use crate::fs_win::DriveInfo;
 use crate::model::{
@@ -658,6 +660,24 @@ impl FilerPaneState {
     }
 }
 
+/// State of a paused multi-file transfer waiting for the user to resolve a
+/// filename conflict at the destination.
+#[derive(Debug, Clone)]
+pub struct PendingTransfer {
+    pub from: PaneSide,
+    pub dest_dir: PathBuf,
+    pub is_move: bool,
+    pub remaining: VecDeque<PathBuf>,
+    pub current_src: PathBuf,
+    pub conflict_dest: PathBuf,
+    pub rename_input: String,
+    pub apply_to_all: bool,
+    pub error: Option<String>,
+    pub ok_count: usize,
+    pub skipped_count: usize,
+    pub failures: Vec<String>,
+}
+
 /// Modal dialogs owned by the Dual-Pane Filer Mode.
 #[derive(Debug, Clone)]
 pub enum DualFilerDialog {
@@ -678,6 +698,8 @@ pub enum DualFilerDialog {
         permanent: bool,
         confirm_checked: bool,
     },
+    /// Confirmation dialog when a copy/move destination already has a same-named entry.
+    ConfirmConflict(PendingTransfer),
 }
 
 /// Payload used for drag & drop between panes.
@@ -795,7 +817,9 @@ impl DualFilerState {
     /// Copies or moves `paths` from `from`'s pane into the opposite pane's
     /// current folder and refreshes both panes.
     ///
-    /// Returns a concise Japanese status summary.
+    /// When a destination file/folder with the same name already exists, pauses
+    /// the batch and opens [`DualFilerDialog::ConfirmConflict`] so the user can
+    /// choose Overwrite, Rename, or Skip.
     pub fn transfer_paths(&mut self, paths: &[PathBuf], from: PaneSide, is_move: bool) -> String {
         let Some(dest_dir) = self.pane(from.opposite()).current_folder_path() else {
             return "移動先フォルダが選択されていません".to_string();
@@ -809,36 +833,198 @@ impl DualFilerState {
             );
         }
 
-        let mut skipped_same_dir = 0usize;
-        let mut ok = 0usize;
-        let mut failures: Vec<String> = Vec::new();
+        let remaining: VecDeque<PathBuf> = paths.iter().cloned().collect();
+        self.continue_transfer_queue(from, dest_dir, is_move, remaining, None, 0, 0, Vec::new())
+    }
 
-        for path in paths {
-            if is_move {
-                let same_dir = path.parent().is_some_and(|parent| {
-                    parent
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
+    /// Continues a paused transfer after the user picks an action in
+    /// [`DualFilerDialog::ConfirmConflict`].
+    pub fn resolve_transfer_conflict(
+        &mut self,
+        resolution: ConflictResolution,
+        apply_to_all: bool,
+    ) -> String {
+        let pending = match std::mem::replace(&mut self.dialog, DualFilerDialog::None) {
+            DualFilerDialog::ConfirmConflict(p) => p,
+            other => {
+                self.dialog = other;
+                return String::new();
+            }
+        };
+
+        let PendingTransfer {
+            from,
+            dest_dir,
+            is_move,
+            remaining,
+            current_src,
+            conflict_dest,
+            rename_input,
+            apply_to_all: _,
+            error: _,
+            mut ok_count,
+            mut skipped_count,
+            failures,
+        } = pending;
+
+        let res = if is_move {
+            move_entry_with_resolution(&current_src, &dest_dir, &resolution)
+        } else {
+            copy_entry_with_resolution(&current_src, &dest_dir, &resolution)
+        };
+
+        match res {
+            Ok(Some(_)) => ok_count += 1,
+            Ok(None) => skipped_count += 1,
+            Err(err) => {
+                // Keep the conflict dialog open when the user typed an invalid or
+                // still-colliding rename target, or attempted self-overwrite.
+                self.dialog = DualFilerDialog::ConfirmConflict(PendingTransfer {
+                    from,
+                    dest_dir,
+                    is_move,
+                    remaining,
+                    current_src,
+                    conflict_dest,
+                    rename_input,
+                    apply_to_all,
+                    error: Some(err.clone()),
+                    ok_count,
+                    skipped_count,
+                    failures,
                 });
+                return err;
+            }
+        }
+
+        let batch_resolution = if apply_to_all {
+            Some(match resolution {
+                ConflictResolution::RenameTo(_) => ConflictResolution::AutoRename,
+                other => other,
+            })
+        } else {
+            None
+        };
+
+        self.continue_transfer_queue(
+            from,
+            dest_dir,
+            is_move,
+            remaining,
+            batch_resolution,
+            ok_count,
+            skipped_count,
+            failures,
+        )
+    }
+
+    /// Cancels a paused conflict transfer, refreshing panes if any earlier items
+    /// in the batch had already succeeded.
+    pub fn cancel_transfer_conflict(&mut self) -> String {
+        let pending = match std::mem::replace(&mut self.dialog, DualFilerDialog::None) {
+            DualFilerDialog::ConfirmConflict(p) => p,
+            other => {
+                self.dialog = other;
+                return String::new();
+            }
+        };
+
+        let mut failures = pending.failures;
+        if pending.ok_count > 0 {
+            for side in [pending.from, pending.from.opposite()] {
+                if let Err(err) = self.pane_mut(side).refresh() {
+                    failures.push(err);
+                }
+            }
+        }
+
+        let verb = if pending.is_move { "移動" } else { "コピー" };
+        let msg = if pending.ok_count > 0 {
+            format!("{} 件を{}したあと残りをキャンセルしました", pending.ok_count, verb)
+        } else {
+            format!("{}をキャンセルしました", verb)
+        };
+        self.status_message = msg.clone();
+        msg
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn continue_transfer_queue(
+        &mut self,
+        from: PaneSide,
+        dest_dir: PathBuf,
+        is_move: bool,
+        mut remaining: VecDeque<PathBuf>,
+        default_resolution: Option<ConflictResolution>,
+        mut ok_count: usize,
+        mut skipped_count: usize,
+        mut failures: Vec<String>,
+    ) -> String {
+        while let Some(path) = remaining.pop_front() {
+            if is_move {
+                let same_dir = path
+                    .parent()
+                    .is_some_and(|parent| is_same_path_ci(parent, &dest_dir));
                 if same_dir {
-                    skipped_same_dir += 1;
+                    skipped_count += 1;
                     continue;
                 }
             }
 
+            if let Some(conflict_dest) = check_transfer_conflict(&path, &dest_dir) {
+                if let Some(ref resolution) = default_resolution {
+                    let result = if is_move {
+                        move_entry_with_resolution(&path, &dest_dir, resolution)
+                    } else {
+                        copy_entry_with_resolution(&path, &dest_dir, resolution)
+                    };
+                    match result {
+                        Ok(Some(_)) => ok_count += 1,
+                        Ok(None) => skipped_count += 1,
+                        Err(err) => failures.push(err),
+                    }
+                    continue;
+                }
+
+                // Pause the transfer and ask the user how to resolve this conflict.
+                let suggested = suggest_unique_filename(&path, &dest_dir);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.dialog = DualFilerDialog::ConfirmConflict(PendingTransfer {
+                    from,
+                    dest_dir,
+                    is_move,
+                    remaining,
+                    current_src: path,
+                    conflict_dest,
+                    rename_input: suggested,
+                    apply_to_all: false,
+                    error: None,
+                    ok_count,
+                    skipped_count,
+                    failures,
+                });
+                let msg = format!("同名の項目が存在するため確認待ち: {}", name);
+                self.status_message = msg.clone();
+                return msg;
+            }
+
             let result = if is_move {
-                move_entry_to_dir(path, &dest_dir)
+                move_entry_with_resolution(&path, &dest_dir, &ConflictResolution::AutoRename)
             } else {
-                copy_entry_to_dir(path, &dest_dir)
+                copy_entry_with_resolution(&path, &dest_dir, &ConflictResolution::AutoRename)
             };
 
             match result {
-                Ok(_) => ok += 1,
+                Ok(Some(_)) => ok_count += 1,
+                Ok(None) => skipped_count += 1,
                 Err(err) => failures.push(err),
             }
         }
 
-        if ok > 0 {
+        if ok_count > 0 {
             for side in [from, from.opposite()] {
                 if let Err(err) = self.pane_mut(side).refresh() {
                     failures.push(err);
@@ -847,12 +1033,12 @@ impl DualFilerState {
         }
 
         let verb = if is_move { "移動" } else { "コピー" };
-        let mut msg = format!("{} {} 件を{}しました", if skipped_same_dir > 0 { "(重複)" } else { "" }, ok, verb).trim().to_string();
+        let mut msg = format!("{} 件を{}しました", ok_count, verb);
         if !failures.is_empty() {
             msg.push_str(&format!(" (失敗: {} 件)", failures.len()));
         }
-        if skipped_same_dir > 0 {
-            msg.push_str(&format!(" (スキップ: {} 件)", skipped_same_dir));
+        if skipped_count > 0 {
+            msg.push_str(&format!(" (スキップ: {} 件)", skipped_count));
         }
         self.status_message = msg.clone();
         msg
@@ -1227,17 +1413,97 @@ mod tests {
         assert!(left.root().join("photo.png").is_file());
         assert!(right.root().join("photo.png").is_file());
 
-        // Move: source disappears, destination keeps the file.
-        let moved_msg = state.transfer_selected(PaneSide::Left, true);
+        // Move when destination already has photo.png -> opens ConfirmConflict dialog.
+        let conflict_msg = state.transfer_selected(PaneSide::Left, true);
+        assert!(conflict_msg.contains("確認待ち"));
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+        assert!(left.root().join("photo.png").is_file());
+
+        // Resolving with Overwrite completes the move.
+        let moved_msg = state.resolve_transfer_conflict(ConflictResolution::Overwrite, false);
         assert!(moved_msg.contains("移動"));
-        assert!(left.root().join("photo.png").is_file() != right.root().join("photo.png").is_file());
-        // After the move the file lives only in one place (right side).
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert!(!left.root().join("photo.png").exists());
         assert!(right.root().join("photo.png").is_file());
 
         // Same-directory move is skipped gracefully instead of failing.
         state.pane_mut(PaneSide::Right).refresh().unwrap();
         let msg = state.transfer_paths(&[right.root().join("photo.png")], PaneSide::Left, true);
         assert!(msg.contains("スキップ") || msg.contains("移動"));
+    }
+
+    #[test]
+    fn transfer_conflict_overwrite_rename_skip_and_apply_all() {
+        let left = TempDirGuard::new("conflict_l");
+        let right = TempDirGuard::new("conflict_r");
+
+        fs::write(left.root().join("a.png"), b"new_a").unwrap();
+        fs::write(left.root().join("b.png"), b"new_b").unwrap();
+        fs::write(left.root().join("c.png"), b"new_c").unwrap();
+        fs::write(right.root().join("a.png"), b"old_a").unwrap();
+        fs::write(right.root().join("b.png"), b"old_b").unwrap();
+        fs::write(right.root().join("c.png"), b"old_c").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(left.root().to_path_buf()), true)
+            .unwrap();
+        state
+            .pane_mut(PaneSide::Right)
+            .navigate_to(BrowseLocation::Folder(right.root().to_path_buf()), true)
+            .unwrap();
+
+        // Start copying all 3 conflicting files -> pauses on a.png.
+        state.transfer_paths(
+            &[
+                left.root().join("a.png"),
+                left.root().join("b.png"),
+                left.root().join("c.png"),
+            ],
+            PaneSide::Left,
+            false,
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+
+        // 1) Overwrite a.png -> pauses on b.png.
+        state.resolve_transfer_conflict(ConflictResolution::Overwrite, false);
+        assert_eq!(fs::read(right.root().join("a.png")).unwrap(), b"new_a");
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+
+        // 2) Rename b.png to custom name -> pauses on c.png.
+        state.resolve_transfer_conflict(
+            ConflictResolution::RenameTo("b_custom.png".to_string()),
+            false,
+        );
+        assert_eq!(fs::read(right.root().join("b.png")).unwrap(), b"old_b");
+        assert_eq!(
+            fs::read(right.root().join("b_custom.png")).unwrap(),
+            b"new_b"
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+
+        // 3) Skip c.png -> completes batch and closes dialog.
+        let summary = state.resolve_transfer_conflict(ConflictResolution::Skip, false);
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert_eq!(fs::read(right.root().join("c.png")).unwrap(), b"old_c");
+        assert!(summary.contains("2 件をコピー"));
+        assert!(summary.contains("スキップ: 1 件"));
+
+        // 4) Apply-to-all with RenameTo auto-renames remaining collisions.
+        state.transfer_paths(
+            &[left.root().join("a.png"), left.root().join("c.png")],
+            PaneSide::Left,
+            false,
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+        state.resolve_transfer_conflict(
+            ConflictResolution::RenameTo("a (1).png".to_string()),
+            true,
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert!(right.root().join("a (1).png").is_file());
+        assert!(right.root().join("c (1).png").is_file());
     }
 
     #[test]
