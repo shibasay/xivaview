@@ -84,7 +84,7 @@ struct PaneEvents {
     expand_viewer: Option<(PaneSide, bool)>,
     sort: Option<(PaneSide, SortKey, SortOrder)>,
     start_drag: Option<(PaneSide, Vec<PathBuf>)>,
-    drop_request: Option<(PaneSide, PaneSide, bool)>,
+    drop_request: Option<(PaneSide, Vec<PathBuf>, bool)>,
     set_active: Option<PaneSide>,
 }
 
@@ -163,14 +163,10 @@ fn apply_events(state: &mut DualFilerState, events: PaneEvents) {
         }
     }
 
-    if let Some((_target_side, _source_side, is_copy)) = events.drop_request {
-        let paths = state
-            .drag_payload
-            .as_ref()
-            .map(|p| p.paths.clone())
-            .unwrap_or_default();
-        let verb = if is_copy { "コピー" } else { "移動" };
-        state.status_message = format!("{} 件を{}します...", paths.len(), verb);
+    if let Some((source_side, paths, is_copy)) = events.drop_request {
+        if !paths.is_empty() {
+            state.transfer_paths(&paths, source_side, !is_copy);
+        }
     }
 
     if let Some(side) = events.set_active {
@@ -1883,7 +1879,7 @@ fn handle_drag_drop(
 
     egui::Area::new(egui::Id::new("dual_filer_drag_badge"))
         .order(egui::Order::Tooltip)
-        .default_pos(badge_pos)
+        .fixed_pos(badge_pos)
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(if is_copy {
@@ -1900,8 +1896,7 @@ fn handle_drag_drop(
     // Drop handling.
     if ctx.input(|i| i.pointer.any_released()) {
         if hovering_target {
-            let target_side = payload.source_side.opposite();
-            events.drop_request = Some((target_side, payload.source_side, is_copy));
+            events.drop_request = Some((payload.source_side, payload.paths, is_copy));
         }
         state.drag_payload = None;
     }
@@ -2176,5 +2171,51 @@ mod tests {
         assert!(!src.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_request_executes_move_and_copy_transfer() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "xivaview_ui_dnd_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let left_dir = base.join("left");
+        let right_dir = base.join("right");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&left_dir).unwrap();
+        fs::create_dir_all(&right_dir).unwrap();
+        let photo = left_dir.join("dragged.png");
+        fs::write(&photo, b"img").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(left_dir.clone()), true)
+            .unwrap();
+        state
+            .pane_mut(PaneSide::Right)
+            .navigate_to(BrowseLocation::Folder(right_dir.clone()), true)
+            .unwrap();
+
+        // Copy via Ctrl+drop
+        let mut events = PaneEvents::default();
+        events.drop_request = Some((PaneSide::Left, vec![photo.clone()], true));
+        apply_events(&mut state, events);
+        assert!(photo.is_file());
+        assert!(right_dir.join("dragged.png").is_file());
+
+        // Move via normal drop
+        let photo2 = left_dir.join("moved.png");
+        fs::write(&photo2, b"img2").unwrap();
+        let mut events = PaneEvents::default();
+        events.drop_request = Some((PaneSide::Left, vec![photo2.clone()], false));
+        apply_events(&mut state, events);
+        assert!(!photo2.exists());
+        assert!(right_dir.join("moved.png").is_file());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
