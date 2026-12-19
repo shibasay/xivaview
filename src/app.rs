@@ -908,10 +908,7 @@ impl XiVaViewApp {
         }
     }
 
-    fn reveal_at(&mut self, pos: usize) {
-        let Some(entry) = self.entry_at(pos).cloned() else {
-            return;
-        };
+    fn reveal_entry_in_explorer(&mut self, entry: &MediaEntry) {
         match entry.source.as_file_path() {
             Some(path) => match reveal_in_explorer(path) {
                 Ok(()) => self.status_message = format!("Explorer で表示: {}", entry.name),
@@ -921,6 +918,13 @@ impl XiVaViewApp {
                 self.status_message = format!("書庫内の項目は表示できません: {}", entry.name);
             }
         }
+    }
+
+    fn reveal_at(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        self.reveal_entry_in_explorer(&entry);
     }
 
     fn toggle_favorite_path(&mut self, path: PathBuf) {
@@ -2004,6 +2008,11 @@ impl XiVaViewApp {
                                 self.quick_copy_entry(entry, Some(false));
                             }
                         }
+                        ViewerAction::RevealInExplorer => {
+                            if let Some(entry) = entry_copy.as_ref() {
+                                self.reveal_entry_in_explorer(entry);
+                            }
+                        }
                     }
                 }
             });
@@ -2211,6 +2220,11 @@ impl XiVaViewApp {
                                 ViewerAction::QuickCopyCurrent => {
                                     if let Some(entry) = entry_copy.as_ref() {
                                         self.quick_copy_entry(entry, Some(true));
+                                    }
+                                }
+                                ViewerAction::RevealInExplorer => {
+                                    if let Some(entry) = entry_copy.as_ref() {
+                                        self.reveal_entry_in_explorer(entry);
                                     }
                                 }
                             }

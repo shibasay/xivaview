@@ -531,6 +531,7 @@ fn render_pane_side(
             state,
             image_manager,
             thumb_manager,
+            actions,
             events,
             side,
             any_other_modal_open,
@@ -1743,6 +1744,7 @@ fn render_expanded_pane(
     state: &mut DualFilerState,
     image_manager: &mut ImageManager,
     thumb_manager: &mut ThumbManager,
+    actions: &mut Vec<DualFilerUiAction>,
     events: &mut PaneEvents,
     side: PaneSide,
     any_other_modal_open: bool,
@@ -1810,6 +1812,11 @@ fn render_expanded_pane(
                 let paths = pane.selected_file_paths();
                 if !paths.is_empty() {
                     events.delete = Some((side, paths, permanent));
+                }
+            }
+            crate::ui::viewer::ViewerAction::RevealInExplorer => {
+                if let Some(path) = entry.source.as_file_path() {
+                    actions.push(DualFilerUiAction::RevealInExplorer(path.to_path_buf()));
                 }
             }
             _ => {}
