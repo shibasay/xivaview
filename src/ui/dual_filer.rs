@@ -1448,15 +1448,16 @@ fn render_row(
 
     if resp.clicked() {
         events.set_active = Some(side);
-        let mods = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+        let mods = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
         match row {
             FilerRow::ParentDir => {
                 pane.cursor_pos = Some(filtered_pos);
                 pane.selected_rows.clear();
+                pane.selection_anchor = None;
             }
             _ => {
                 if mods.1 {
-                    pane.select_range(filtered_pos);
+                    pane.select_range_with_mode(filtered_pos, mods.0);
                 } else if mods.0 {
                     pane.toggle_select(filtered_pos);
                 } else {

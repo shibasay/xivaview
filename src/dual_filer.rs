@@ -285,6 +285,7 @@ impl FilerPaneState {
                 .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(&name[..]))
             {
                 self.cursor_pos = Some(pos);
+                self.selection_anchor = Some(pos);
             }
         }
 
@@ -365,6 +366,9 @@ impl FilerPaneState {
         self.selected_rows.clear();
         if !matches!(self.rows.get(row_idx), Some(FilerRow::ParentDir)) {
             self.selected_rows.insert(row_idx);
+            self.selection_anchor = Some(filtered_pos);
+        } else {
+            self.selection_anchor = None;
         }
         self.cursor_pos = Some(filtered_pos);
     }
@@ -380,26 +384,51 @@ impl FilerPaneState {
         if !self.selected_rows.remove(&row_idx) {
             self.selected_rows.insert(row_idx);
         }
+        self.selection_anchor = Some(filtered_pos);
         self.cursor_pos = Some(filtered_pos);
     }
 
-    /// Extends the selection from [`Self::selection_anchor`] to `filtered_pos`.
+    /// Selects the contiguous range from [`Self::selection_anchor`] (or the
+    /// current cursor when no anchor has been set yet) to `filtered_pos`,
+    /// replacing any previous selection.
     pub fn select_range(&mut self, filtered_pos: usize) {
+        self.select_range_with_mode(filtered_pos, false);
+    }
+
+    /// Selects the contiguous range from [`Self::selection_anchor`] to
+    /// `filtered_pos`. When `additive` is `false` (Shift+click), existing
+    /// selections outside the range are cleared; when `true` (Ctrl+Shift+click),
+    /// the range is added to the existing selection.
+    pub fn select_range_with_mode(&mut self, filtered_pos: usize, additive: bool) {
         let len = self.filtered_indices.len();
         let Some(pos) = (filtered_pos < len).then_some(filtered_pos) else {
             return;
         };
 
-        let anchor = match self.selection_anchor {
-            Some(a) if a < len => a,
-            _ => pos,
-        };
-        self.selection_anchor = Some(pos);
+        let anchor = self
+            .selection_anchor
+            .filter(|&a| a < len)
+            .or_else(|| {
+                self.cursor_pos.filter(|&c| {
+                    c < len
+                        && !self
+                            .filtered_indices
+                            .get(c)
+                            .and_then(|&ri| self.rows.get(ri))
+                            .is_some_and(|r| r.is_parent())
+                })
+            })
+            .unwrap_or(pos);
+        self.selection_anchor = Some(anchor);
+
+        if !additive {
+            self.selected_rows.clear();
+        }
 
         let start = anchor.min(pos);
         let end = anchor.max(pos);
-        for pos in start..=end {
-            if let Some(&row_idx) = self.filtered_indices.get(pos) {
+        for p in start..=end {
+            if let Some(&row_idx) = self.filtered_indices.get(p) {
                 if !matches!(self.rows.get(row_idx), Some(FilerRow::ParentDir)) {
                     self.selected_rows.insert(row_idx);
                 }
@@ -1124,5 +1153,69 @@ mod tests {
 
         let paths = pane.selected_file_paths();
         assert!(paths.iter().all(|p| p.is_file()));
+    }
+
+    #[test]
+    fn select_range_shift_click_behavior() {
+        let g = TempDirGuard::new("shift_select");
+        let dir = g.root();
+
+        for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut pane = FilerPaneState::new();
+        pane.navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .expect("ナビゲーション失敗");
+
+        let pos_of = |pane: &FilerPaneState, target: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(target))
+                .expect("対象行が見つかりません")
+        };
+        let selected_names = |pane: &FilerPaneState| -> Vec<String> {
+            pane.filtered_indices
+                .iter()
+                .filter(|&&ri| pane.selected_rows.contains(&ri))
+                .filter_map(|&ri| pane.rows.get(ri).map(|r| r.display_name().to_string()))
+                .collect()
+        };
+
+        let pa = pos_of(&pane, "a.png");
+        let pb = pos_of(&pane, "b.png");
+        let pc = pos_of(&pane, "c.png");
+        let pd = pos_of(&pane, "d.png");
+        let pe = pos_of(&pane, "e.png");
+
+        // Initial Shift+click right after navigation falls back to cursor_pos (a.png).
+        pane.select_range(pc);
+        assert_eq!(selected_names(&pane), vec!["a.png", "b.png", "c.png"]);
+        assert_eq!(pane.selection_anchor, Some(pa));
+
+        // Normal click sets anchor; Shift+click selects contiguous range forward.
+        pane.select_single(pb);
+        assert_eq!(selected_names(&pane), vec!["b.png"]);
+        pane.select_range(pd);
+        assert_eq!(selected_names(&pane), vec!["b.png", "c.png", "d.png"]);
+        assert_eq!(pane.selection_anchor, Some(pb));
+
+        // Subsequent Shift+click keeps the original anchor and updates the range.
+        pane.select_range(pc);
+        assert_eq!(selected_names(&pane), vec!["b.png", "c.png"]);
+        assert_eq!(pane.selection_anchor, Some(pb));
+
+        // Backward Shift+click (target before anchor) works too.
+        pane.select_single(pd);
+        pane.select_range(pb);
+        assert_eq!(selected_names(&pane), vec!["b.png", "c.png", "d.png"]);
+        assert_eq!(pane.selection_anchor, Some(pd));
+
+        // Ctrl+click updates anchor, and Ctrl+Shift+click extends additively.
+        pane.select_single(pa);
+        pane.toggle_select(pd);
+        assert_eq!(selected_names(&pane), vec!["a.png", "d.png"]);
+        pane.select_range_with_mode(pe, true);
+        assert_eq!(selected_names(&pane), vec!["a.png", "d.png", "e.png"]);
     }
 }
