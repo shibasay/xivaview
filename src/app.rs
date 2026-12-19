@@ -2277,7 +2277,7 @@ impl XiVaViewApp {
         match self.config.app_mode {
             AppMode::Viewer => {
                 let folder = match &self.current_location {
-                    Some(BrowseLocation::Folder(p)) => Some(p.clone()),
+                    Some(BrowseLocation::Folder(p)) => Some(p.as_path()),
                     _ => None,
                 };
                 self.viewer_watcher.set_path(folder);
@@ -2290,16 +2290,8 @@ impl XiVaViewApp {
             }
             AppMode::DualFiler => {
                 self.viewer_watcher.set_path(None);
-                let left_dir = self
-                    .dual_filer
-                    .left
-                    .current_folder_path()
-                    .map(|p| p.to_path_buf());
-                let right_dir = self
-                    .dual_filer
-                    .right
-                    .current_folder_path()
-                    .map(|p| p.to_path_buf());
+                let left_dir = self.dual_filer.left.current_folder_path();
+                let right_dir = self.dual_filer.right.current_folder_path();
                 self.dual_left_watcher.set_path(left_dir);
                 self.dual_right_watcher.set_path(right_dir);
 
