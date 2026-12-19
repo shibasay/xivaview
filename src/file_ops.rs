@@ -315,6 +315,143 @@ pub fn move_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> 
     Ok(dst)
 }
 
+/// Returns `true` when `dest_dir` is the same directory as `src_dir` or lies
+/// inside `src_dir` (preventing infinite recursion on folder copy/move).
+fn is_same_or_descendant_dir(src_dir: &Path, dest_dir: &Path) -> bool {
+    if let (Ok(src_c), Ok(dst_c)) = (std::fs::canonicalize(src_dir), std::fs::canonicalize(dest_dir))
+    {
+        return dst_c == src_c || dst_c.starts_with(&src_c);
+    }
+
+    let src_s = src_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    let dst_s = dest_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    if dst_s == src_s {
+        return true;
+    }
+    dst_s
+        .strip_prefix(&src_s)
+        .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("フォルダの作成に失敗しました ({}): {}", dst.display(), e))?;
+
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("フォルダの読み取りに失敗しました ({}): {}", src.display(), e))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("フォルダ項目の取得に失敗しました: {}", e))?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("ファイル種別の取得に失敗しました: {}", e))?;
+
+        if file_type.is_dir() {
+            copy_dir_recursive(&child_src, &child_dst)?;
+        } else {
+            std::fs::copy(&child_src, &child_dst)
+                .map_err(|e| format!("コピーに失敗しました ({}): {}", child_src.display(), e))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Copies a file or directory `src` into `dest_dir`, avoiding overwrites with
+/// numbered suffixes.
+pub fn copy_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if src.is_file() {
+        return copy_file_to_dir(src, dest_dir);
+    }
+    if !src.is_dir() {
+        return Err(format!("コピー元が見つかりません: {}", src.display()));
+    }
+    if !dest_dir.is_dir() {
+        return Err(format!(
+            "コピー先フォルダが存在しません: {}",
+            dest_dir.display()
+        ));
+    }
+    if is_same_or_descendant_dir(src, dest_dir) {
+        return Err("フォルダを自分自身の配下へコピーすることはできません".to_string());
+    }
+
+    let dir_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "フォルダ名の取得に失敗しました".to_string())?;
+
+    let dst = unique_dest_path(dest_dir, dir_name);
+    if let Err(err) = copy_dir_recursive(src, &dst) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(err);
+    }
+
+    Ok(dst)
+}
+
+/// Moves a file or directory `src` into `dest_dir`, falling back to recursive
+/// copy + remove across volumes.
+pub fn move_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if src.is_file() {
+        return move_file_to_dir(src, dest_dir);
+    }
+    if !src.is_dir() {
+        return Err(format!("移動元が見つかりません: {}", src.display()));
+    }
+    if !dest_dir.is_dir() {
+        return Err(format!(
+            "移動先フォルダが存在しません: {}",
+            dest_dir.display()
+        ));
+    }
+
+    if let Some(parent) = src.parent() {
+        if parent == dest_dir
+            || parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
+        {
+            return Err("移動先が現在のフォルダと同じです".to_string());
+        }
+    }
+
+    if is_same_or_descendant_dir(src, dest_dir) {
+        return Err("フォルダを自分自身の配下へ移動することはできません".to_string());
+    }
+
+    let dir_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "フォルダ名の取得に失敗しました".to_string())?;
+
+    let dst = unique_dest_path(dest_dir, dir_name);
+
+    if std::fs::rename(src, &dst).is_ok() {
+        return Ok(dst);
+    }
+
+    if let Err(err) = copy_dir_recursive(src, &dst) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(format!("移動(コピー)に失敗しました: {}", err));
+    }
+
+    if let Err(e) = std::fs::remove_dir_all(src) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(format!("移動元の削除に失敗しました: {}", e));
+    }
+
+    Ok(dst)
+}
+
 /// Opens a native Windows folder picker dialog.
 pub fn pick_destination_folder(initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
@@ -617,5 +754,37 @@ mod tests {
             copy_bytes_to_dir(b"world", "nested/folder/shot.png", dir).expect("重複回避失敗");
         assert_eq!(dst2.file_name().unwrap(), "shot (1).png");
         assert_eq!(fs::read(&dst2).unwrap(), b"world");
+    }
+
+    #[test]
+    fn copy_and_move_entry_supports_directories_and_guards_descendants() {
+        let g = TempDirGuard::new("dir_transfer");
+        let root = g.root();
+        let src_dir = root.join("album");
+        let nested = src_dir.join("inner");
+        let dest_parent = root.join("dest");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&dest_parent).unwrap();
+        fs::write(src_dir.join("a.png"), b"a").unwrap();
+        fs::write(nested.join("b.png"), b"b").unwrap();
+
+        // Guard against copying/moving into self or descendant.
+        assert!(copy_entry_to_dir(&src_dir, &src_dir).is_err());
+        assert!(copy_entry_to_dir(&src_dir, &nested).is_err());
+        assert!(move_entry_to_dir(&src_dir, &nested).is_err());
+
+        // Recursive copy preserves source and copies nested contents.
+        let copied = copy_entry_to_dir(&src_dir, &dest_parent).expect("フォルダコピー失敗");
+        assert_eq!(copied.file_name().unwrap(), "album");
+        assert!(src_dir.join("a.png").is_file());
+        assert_eq!(fs::read(copied.join("a.png")).unwrap(), b"a");
+        assert_eq!(fs::read(copied.join("inner").join("b.png")).unwrap(), b"b");
+
+        // Move removes source and places directory under destination.
+        let dest_parent2 = root.join("dest2");
+        fs::create_dir_all(&dest_parent2).unwrap();
+        let moved = move_entry_to_dir(&src_dir, &dest_parent2).expect("フォルダ移動失敗");
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(moved.join("inner").join("b.png")).unwrap(), b"b");
     }
 }

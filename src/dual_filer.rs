@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::archive;
 use crate::file_ops::{
-    copy_file_to_dir, create_directory, create_unique_directory, move_file_to_dir, rename_file,
+    copy_entry_to_dir, create_directory, create_unique_directory, move_entry_to_dir, rename_file,
 };
 use crate::fs_win::DriveInfo;
 use crate::model::{
@@ -827,9 +827,9 @@ impl DualFilerState {
             }
 
             let result = if is_move {
-                move_file_to_dir(path, &dest_dir)
+                move_entry_to_dir(path, &dest_dir)
             } else {
-                copy_file_to_dir(path, &dest_dir)
+                copy_entry_to_dir(path, &dest_dir)
             };
 
             match result {
