@@ -1919,16 +1919,28 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
             target_path,
             new_name,
             error,
-            ..
+            focus_requested,
         } => {
             let mut name = new_name;
-            let err = error;
+            let mut want_focus = focus_requested;
+            let mut err = error;
             let mut action: Option<DialogOutcome> = None;
 
             egui::Window::new("リネーム")
                 .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut name));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut name).desired_width(280.0),
+                    );
+                    if want_focus {
+                        resp.request_focus();
+                        want_focus = false;
+                    }
+                    if resp.changed() {
+                        err = None;
+                    }
 
                     if let Some(msg) = err.as_deref() {
                         ui.colored_label(Color32::LIGHT_RED, msg);
@@ -1937,32 +1949,59 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                     let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-                    if ui.button("OK").clicked() || enter {
-                        action = Some(DialogOutcome::Rename {
-                            side,
-                            target_path,
-                            name,
-                        });
-                    }
-                    if ui.button("キャンセル").clicked() || cancel {
-                        action = Some(DialogOutcome::Cancel);
-                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK (Enter)").clicked() || enter {
+                            action = Some(DialogOutcome::Rename {
+                                side,
+                                target_path: target_path.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                        if ui.button("キャンセル (Esc)").clicked() || cancel {
+                            action = Some(DialogOutcome::Cancel);
+                        }
+                    });
                 });
 
             match action {
                 Some(DialogOutcome::Rename {
                     side,
                     target_path,
-                    name,
-                }) => match state.execute_rename(side, &target_path, &name) {
+                    name: submitted,
+                }) => match state.execute_rename(side, &target_path, &submitted) {
                     Ok(msg) => {
                         state.status_message = msg;
                         state.dialog = DualFilerDialog::None;
                     }
-                    Err(err) => set_dialog_error(state, &err),
+                    Err(err_msg) => {
+                        if let DualFilerDialog::Rename {
+                            new_name: stored_name,
+                            error: stored_err,
+                            focus_requested: stored_focus,
+                            ..
+                        } = &mut state.dialog
+                        {
+                            *stored_name = submitted;
+                            *stored_err = Some(err_msg);
+                            *stored_focus = want_focus;
+                        }
+                    }
                 },
                 Some(DialogOutcome::Cancel) => state.dialog = DualFilerDialog::None,
-                None => {}
+                None => {
+                    if let DualFilerDialog::Rename {
+                        new_name: stored_name,
+                        error: stored_err,
+                        focus_requested: stored_focus,
+                        ..
+                    } = &mut state.dialog
+                    {
+                        *stored_name = name;
+                        *stored_err = err;
+                        *stored_focus = want_focus;
+                    }
+                }
             }
         }
 
@@ -2053,8 +2092,89 @@ enum DialogOutcome {
     Cancel,
 }
 
-fn set_dialog_error(state: &mut DualFilerState, err: &str) {
-    if let DualFilerDialog::Rename { error, .. } = &mut state.dialog {
-        *error = Some(err.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn rename_dialog_accepts_keyboard_input_and_persists_across_frames() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "xivaview_ui_rename_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("old.png");
+        fs::write(&src, b"img").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.clone()), true)
+            .unwrap();
+        state.dialog = DualFilerDialog::Rename {
+            side: PaneSide::Left,
+            target_path: src.clone(),
+            new_name: "old.png".to_string(),
+            error: None,
+            focus_requested: true,
+        };
+
+        let ctx = egui::Context::default();
+
+        // Frame 1: requests focus on the TextEdit.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+        match &state.dialog {
+            DualFilerDialog::Rename {
+                focus_requested, ..
+            } => assert!(!focus_requested, "focus_requested should be cleared after frame 1"),
+            other => panic!("expected Rename dialog, got {:?}", other),
+        }
+
+        // Frame 2: type text into the focused TextEdit.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Text("_v2".to_string()));
+        let _ = ctx.run(input, |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+
+        // Frame 3: idle frame must retain the edited text (not reset it).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+        let edited_name = match &state.dialog {
+            DualFilerDialog::Rename { new_name, .. } => new_name.clone(),
+            other => panic!("expected Rename dialog, got {:?}", other),
+        };
+        assert!(
+            edited_name.contains("_v2"),
+            "expected typed text to persist, got {:?}",
+            edited_name
+        );
+
+        // Frame 4: pressing Enter submits the rename and closes the dialog.
+        let mut submit = egui::RawInput::default();
+        submit.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(submit, |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert!(dir.join(&edited_name).is_file());
+        assert!(!src.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

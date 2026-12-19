@@ -838,6 +838,30 @@ impl DualFilerState {
 
         if let Err(err) = self.pane_mut(side).refresh() {
             self.status_message = format!("更新失敗: {}", err);
+        } else {
+            let pane = self.pane_mut(side);
+            if let Some(pos) = pane
+                .filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(&new_name))
+            {
+                pane.select_single(pos);
+                pane.pending_scroll_to_cursor = true;
+            }
+        }
+
+        if let Some(parent) = renamed.parent() {
+            let opposite = side.opposite();
+            if self
+                .pane(opposite)
+                .current_folder_path()
+                .is_some_and(|p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&parent.to_string_lossy())
+                })
+            {
+                let _ = self.pane_mut(opposite).refresh();
+            }
         }
 
         Ok(format!("「{}」を「{}」に名前を変更しました", old_name, new_name))
