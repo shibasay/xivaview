@@ -130,7 +130,14 @@ fn apply_events(state: &mut DualFilerState, events: PaneEvents) {
     }
 
     if let Some((side, paths, permanent)) = events.delete {
-        state.execute_delete(side, &paths, permanent);
+        if !paths.is_empty() {
+            state.dialog = DualFilerDialog::ConfirmDelete {
+                side,
+                paths,
+                permanent,
+                confirm_checked: false,
+            };
+        }
     }
 
     if let Some((side, parent_dir)) = events.create_new_folder {
@@ -2023,8 +2030,10 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
 
             egui::Window::new(title)
                 .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("{} {} 件の項目をしますか？", paths.len(), verb));
+                    ui.label(format!("{} 件の項目を{}しますか？", paths.len(), verb));
 
                     ui.add_space(4.0);
                     ui.separator();
@@ -2046,19 +2055,26 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                             &mut checked,
                             "完全に削除することを理解しました（元に戻せません）",
                         );
-                        if ui
-                            .add_enabled(checked, egui::Button::new("完全に削除"))
-                            .clicked()
-                        {
-                            confirmed = true;
-                        }
-                    } else if ui.button("ゴミ箱へ移動").clicked() {
-                        confirmed = true;
+                        ui.add_space(4.0);
                     }
 
-                    if ui.button("キャンセル").clicked() {
-                        cancelled = true;
-                    }
+                    let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.horizontal(|ui| {
+                        if permanent {
+                            if ui
+                                .add_enabled(checked, egui::Button::new("完全に削除"))
+                                .clicked()
+                            {
+                                confirmed = true;
+                            }
+                        } else if ui.button("ゴミ箱へ移動").clicked() {
+                            confirmed = true;
+                        }
+
+                        if ui.button("キャンセル (Esc)").clicked() || cancel {
+                            cancelled = true;
+                        }
+                    });
                 });
 
             if confirmed {
@@ -2217,5 +2233,48 @@ mod tests {
         assert!(right_dir.join("moved.png").is_file());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_event_opens_confirm_dialog_instead_of_immediate_delete() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "xivaview_ui_del_confirm_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("keep.png");
+        fs::write(&file, b"img").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.clone()), true)
+            .unwrap();
+
+        let mut events = PaneEvents::default();
+        events.delete = Some((PaneSide::Left, vec![file.clone()], true));
+        apply_events(&mut state, events);
+
+        assert!(file.is_file(), "file must not be deleted before confirmation");
+        match &state.dialog {
+            DualFilerDialog::ConfirmDelete {
+                side,
+                paths,
+                permanent,
+                confirm_checked,
+            } => {
+                assert_eq!(*side, PaneSide::Left);
+                assert_eq!(paths, &vec![file.clone()]);
+                assert!(*permanent);
+                assert!(!confirm_checked);
+            }
+            other => panic!("expected ConfirmDelete dialog, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

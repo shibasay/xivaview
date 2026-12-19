@@ -807,8 +807,21 @@ impl DualFilerState {
         }
 
         if ok > 0 {
+            let active_dir = self
+                .pane(side)
+                .current_folder_path()
+                .map(|p| p.to_path_buf());
             if let Err(err) = self.pane_mut(side).refresh() {
                 failures.push(err);
+            }
+            if let Some(dir) = active_dir {
+                let opposite = side.opposite();
+                if self.pane(opposite).current_folder_path().is_some_and(|p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&dir.to_string_lossy())
+                }) {
+                    let _ = self.pane_mut(opposite).refresh();
+                }
             }
         }
 
