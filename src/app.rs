@@ -1448,14 +1448,19 @@ impl XiVaViewApp {
             }
         }
         if f7 || (key_n && ctrl && shift) {
-            if let Some(dir) = self.dual_filer.active_pane().current_folder_path() {
-                self.dual_filer.dialog = DualFilerDialog::NewFolder {
-                    side,
-                    parent_dir: dir.to_path_buf(),
-                    folder_name: String::new(),
-                    error: None,
-                    focus_requested: true,
-                };
+            if let Some(dir) = self
+                .dual_filer
+                .active_pane()
+                .current_folder_path()
+                .map(|p| p.to_path_buf())
+            {
+                match self.dual_filer.execute_new_folder_default(side, &dir) {
+                    Ok(msg) => self.status_message = msg,
+                    Err(err) => {
+                        self.dual_filer.status_message = err.clone();
+                        self.status_message = err;
+                    }
+                }
             }
         }
         if del && !ctrl {

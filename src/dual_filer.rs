@@ -13,13 +13,18 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::archive;
-use crate::file_ops::{copy_file_to_dir, create_directory, move_file_to_dir, rename_file};
+use crate::file_ops::{
+    copy_file_to_dir, create_directory, create_unique_directory, move_file_to_dir, rename_file,
+};
 use crate::fs_win::DriveInfo;
 use crate::model::{
     normalize_windows_path, sort_entries, BrowseLocation, MediaEntry, MediaKind, SortKey,
     SortOrder,
 };
 use crate::ui::viewer::ViewerState;
+
+/// Default name used when creating a new folder without a prompt dialog.
+pub const DEFAULT_NEW_FOLDER_NAME: &str = "新規フォルダ";
 
 /// Which side of the dual-pane window a pane occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -584,14 +589,6 @@ pub enum DualFilerDialog {
         error: Option<String>,
         focus_requested: bool,
     },
-    /// New-folder dialog inside a directory.
-    NewFolder {
-        side: PaneSide,
-        parent_dir: PathBuf,
-        folder_name: String,
-        error: Option<String>,
-        focus_requested: bool,
-    },
     /// Confirmation dialog before deleting entries.
     ConfirmDelete {
         side: PaneSide,
@@ -862,6 +859,51 @@ impl DualFilerState {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| created.display().to_string())
         ))
+    }
+
+    /// Immediately creates a folder named [`DEFAULT_NEW_FOLDER_NAME`] (with an
+    /// automatic numbered suffix on collision) under `parent_dir`, refreshes
+    /// the pane, and selects the newly created folder.
+    pub fn execute_new_folder_default(
+        &mut self,
+        side: PaneSide,
+        parent_dir: &Path,
+    ) -> Result<String, String> {
+        let created = create_unique_directory(parent_dir, DEFAULT_NEW_FOLDER_NAME)?;
+        let created_name = created
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| created.display().to_string());
+
+        if let Err(err) = self.pane_mut(side).refresh() {
+            self.status_message = format!("更新失敗: {}", err);
+        } else {
+            let pane = self.pane_mut(side);
+            if let Some(pos) = pane
+                .filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(&created_name))
+            {
+                pane.select_single(pos);
+                pane.pending_scroll_to_cursor = true;
+            }
+        }
+
+        let opposite = side.opposite();
+        if self
+            .pane(opposite)
+            .current_folder_path()
+            .is_some_and(|p| {
+                p.to_string_lossy()
+                    .eq_ignore_ascii_case(&parent_dir.to_string_lossy())
+            })
+        {
+            let _ = self.pane_mut(opposite).refresh();
+        }
+
+        let msg = format!("「{}」を作成しました", created_name);
+        self.status_message = msg.clone();
+        Ok(msg)
     }
 }
 
@@ -1217,5 +1259,54 @@ mod tests {
         assert_eq!(selected_names(&pane), vec!["a.png", "d.png"]);
         pane.select_range_with_mode(pe, true);
         assert_eq!(selected_names(&pane), vec!["a.png", "d.png", "e.png"]);
+    }
+
+    #[test]
+    fn execute_new_folder_default_creates_and_selects_folder() {
+        let g = TempDirGuard::new("default_new_folder");
+        let dir = g.root();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .expect("ナビゲーション失敗");
+        state
+            .pane_mut(PaneSide::Right)
+            .navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .expect("ナビゲーション失敗");
+
+        let msg1 = state
+            .execute_new_folder_default(PaneSide::Left, dir)
+            .expect("初回作成失敗");
+        assert!(msg1.contains(DEFAULT_NEW_FOLDER_NAME));
+        assert!(dir.join(DEFAULT_NEW_FOLDER_NAME).is_dir());
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some(DEFAULT_NEW_FOLDER_NAME)
+        );
+        // Opposite pane showing the same folder is refreshed as well.
+        assert!(state
+            .pane(PaneSide::Right)
+            .rows
+            .iter()
+            .any(|r| r.display_name() == DEFAULT_NEW_FOLDER_NAME));
+
+        let msg2 = state
+            .execute_new_folder_default(PaneSide::Left, dir)
+            .expect("2回目作成失敗");
+        let expected_second = format!("{} (1)", DEFAULT_NEW_FOLDER_NAME);
+        assert!(msg2.contains(&expected_second));
+        assert!(dir.join(&expected_second).is_dir());
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some(expected_second.as_str())
+        );
     }
 }

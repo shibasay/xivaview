@@ -214,6 +214,25 @@ pub fn create_directory(parent_dir: &Path, name: &str) -> Result<PathBuf, String
         .map_err(|e| format!("フォルダの作成に失敗しました: {}", e))
 }
 
+/// Creates a new folder named `base_name` inside `parent_dir`, appending
+/// `" (1)"`, `" (2)"`, ... when an entry with that name already exists.
+pub fn create_unique_directory(parent_dir: &Path, base_name: &str) -> Result<PathBuf, String> {
+    let validated = validate_new_filename(base_name)?;
+
+    if !parent_dir.is_dir() {
+        return Err(format!(
+            "親フォルダが存在しません: {}",
+            parent_dir.display()
+        ));
+    }
+
+    let target = unique_dest_path(parent_dir, &validated);
+
+    std::fs::create_dir(&target)
+        .map(|_| target)
+        .map_err(|e| format!("フォルダの作成に失敗しました: {}", e))
+}
+
 /// Copies `src` into `dest_dir`, avoiding overwrites with numbered suffixes.
 pub fn copy_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     if !src.is_file() {
@@ -499,6 +518,27 @@ mod tests {
 
         let missing = dir.join("nope");
         assert!(create_directory(&missing, "x").is_err());
+    }
+
+    #[test]
+    fn create_unique_directory_appends_numbers_on_collision() {
+        let g = TempDirGuard::new("mkdir_unique");
+        let dir = g.root();
+
+        let first = create_unique_directory(dir, "新規フォルダ").expect("1回目の作成に失敗");
+        assert_eq!(first.file_name().unwrap(), "新規フォルダ");
+        assert!(first.is_dir());
+
+        let second = create_unique_directory(dir, "新規フォルダ").expect("2回目の作成に失敗");
+        assert_eq!(second.file_name().unwrap(), "新規フォルダ (1)");
+        assert!(second.is_dir());
+
+        let third = create_unique_directory(dir, "新規フォルダ").expect("3回目の作成に失敗");
+        assert_eq!(third.file_name().unwrap(), "新規フォルダ (2)");
+        assert!(third.is_dir());
+
+        let missing = dir.join("missing_parent");
+        assert!(create_unique_directory(&missing, "新規フォルダ").is_err());
     }
 
     #[test]

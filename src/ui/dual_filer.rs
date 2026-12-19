@@ -79,6 +79,7 @@ struct PaneEvents {
     sync_side: Option<PaneSide>,
     transfer_paths: Option<(Vec<PathBuf>, PaneSide, bool)>,
     delete: Option<(PaneSide, Vec<PathBuf>, bool)>,
+    create_new_folder: Option<(PaneSide, PathBuf)>,
     open_dialog: Option<DualFilerDialog>,
     expand_viewer: Option<(PaneSide, bool)>,
     sort: Option<(PaneSide, SortKey, SortOrder)>,
@@ -130,6 +131,12 @@ fn apply_events(state: &mut DualFilerState, events: PaneEvents) {
 
     if let Some((side, paths, permanent)) = events.delete {
         state.execute_delete(side, &paths, permanent);
+    }
+
+    if let Some((side, parent_dir)) = events.create_new_folder {
+        if let Err(err) = state.execute_new_folder_default(side, &parent_dir) {
+            state.status_message = err;
+        }
     }
 
     if let Some(dialog) = events.open_dialog {
@@ -1646,7 +1653,7 @@ fn render_center_bar(
                     is_folder_pane,
                     egui::Button::new("新規フォルダ").min_size(btn_size),
                 )
-                .on_hover_text("新規フォルダ作成 (F7)")
+                .on_hover_text("「新規フォルダ」を作成 (F7)")
                 .clicked()
             {
                 if let Some(dir) = state
@@ -1654,13 +1661,7 @@ fn render_center_bar(
                     .current_folder_path()
                     .map(|p| p.to_path_buf())
                 {
-                    events.open_dialog = Some(DualFilerDialog::NewFolder {
-                        side: state.active_side,
-                        parent_dir: dir,
-                        folder_name: String::new(),
-                        error: None,
-                        focus_requested: true,
-                    });
+                    events.create_new_folder = Some((state.active_side, dir));
                 }
             }
         },
@@ -1962,60 +1963,6 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                 },
                 Some(DialogOutcome::Cancel) => state.dialog = DualFilerDialog::None,
                 None => {}
-                _ => {}
-            }
-        }
-
-        DualFilerDialog::NewFolder {
-            side,
-            parent_dir,
-            folder_name,
-            error,
-            ..
-        } => {
-            let mut name = folder_name;
-            let err = error;
-            let mut action: Option<DialogOutcome> = None;
-
-            egui::Window::new("新規フォルダ")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut name));
-
-                    if let Some(msg) = err.as_deref() {
-                        ui.colored_label(Color32::LIGHT_RED, msg);
-                    }
-
-                    let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-
-                    if ui.button("OK").clicked() || enter {
-                        action = Some(DialogOutcome::NewFolder {
-                            side,
-                            parent_dir,
-                            name,
-                        });
-                    }
-                    if ui.button("キャンセル").clicked() || cancel {
-                        action = Some(DialogOutcome::Cancel);
-                    }
-                });
-
-            match action {
-                Some(DialogOutcome::NewFolder {
-                    side,
-                    parent_dir,
-                    name,
-                }) => match state.execute_new_folder(side, &parent_dir, &name) {
-                    Ok(msg) => {
-                        state.status_message = msg;
-                        state.dialog = DualFilerDialog::None;
-                    }
-                    Err(err) => set_dialog_error(state, &err),
-                },
-                Some(DialogOutcome::Cancel) => state.dialog = DualFilerDialog::None,
-                None => {}
-                _ => {}
             }
         }
 
@@ -2103,19 +2050,11 @@ enum DialogOutcome {
         target_path: PathBuf,
         name: String,
     },
-    NewFolder {
-        side: PaneSide,
-        parent_dir: PathBuf,
-        name: String,
-    },
     Cancel,
 }
 
 fn set_dialog_error(state: &mut DualFilerState, err: &str) {
-    match &mut state.dialog {
-        DualFilerDialog::Rename { error, .. } | DualFilerDialog::NewFolder { error, .. } => {
-            *error = Some(err.to_string());
-        }
-        _ => {}
+    if let DualFilerDialog::Rename { error, .. } = &mut state.dialog {
+        *error = Some(err.to_string());
     }
 }
