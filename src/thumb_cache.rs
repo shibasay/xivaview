@@ -5,8 +5,13 @@
 //! logged and swallowed so that a corrupt or inaccessible cache never aborts a
 //! thumbnail request.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use crossbeam_channel::{RecvTimeoutError, Sender};
 use redb::{ReadableTableMetadata, TableHandle};
 
 use crate::decoder::RgbaImageData;
@@ -16,12 +21,32 @@ use crate::model::{EntrySource, MediaEntry};
 pub const THUMB_TABLE: redb::TableDefinition<&str, &[u8]> =
     redb::TableDefinition::new("thumbnails");
 
+/// Maximum number of thumbnails accumulated before forcing a single `redb` commit.
+const WRITE_BATCH_MAX_ITEMS: usize = 32;
+
+/// Maximum time a thumbnail waits in the write buffer before being committed.
+const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(120);
+
+enum WriteCmd {
+    Put {
+        key: String,
+        blob: Vec<u8>,
+    },
+    Flush(Sender<()>),
+    Clear(Sender<Result<(), String>>),
+}
+
 /// Disk-backed cache for [`RgbaImageData`] thumbnails.
 ///
+/// Writes are coalesced on a dedicated background writer thread so worker
+/// threads never block on per-thumbnail `redb` write locks / `fsync` commits.
 /// If the database cannot be opened, all cache accessors silently degrade to
 /// "cache miss" behaviour (`None` on [`Self::get`], no-op on [`Self::put`]).
 pub struct ThumbDiskCache {
-    db: Option<redb::Database>,
+    db: Option<Arc<redb::Database>>,
+    pending: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    write_tx: Mutex<Option<Sender<WriteCmd>>>,
+    writer_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ThumbDiskCache {
@@ -29,7 +54,7 @@ impl ThumbDiskCache {
     pub fn open_default() -> Self {
         let Some(project_dirs) = directories::ProjectDirs::from("", "", "XiVaView") else {
             log::warn!("could not determine the cache directory; thumbnail disk cache disabled");
-            return Self { db: None };
+            return Self::disabled_inner();
         };
 
         let path = project_dirs.cache_dir().join("thumbnails.redb");
@@ -42,7 +67,7 @@ impl ThumbDiskCache {
                     path.display(),
                     e
                 );
-                Self { db: None }
+                Self::disabled_inner()
             }
         }
     }
@@ -50,7 +75,16 @@ impl ThumbDiskCache {
     /// Creates a disabled (in-memory no-op) cache handle.
     #[cfg(test)]
     pub fn disabled() -> Self {
-        Self { db: None }
+        Self::disabled_inner()
+    }
+
+    fn disabled_inner() -> Self {
+        Self {
+            db: None,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            write_tx: Mutex::new(None),
+            writer_handle: Mutex::new(None),
+        }
     }
 
     /// Opens (or creates) a cache database at `path`.
@@ -81,7 +115,23 @@ impl ThumbDiskCache {
             )
         })?;
 
-        Ok(Self { db: Some(db) })
+        let db = Arc::new(db);
+        let pending: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = crossbeam_channel::unbounded::<WriteCmd>();
+
+        let writer_db = Arc::clone(&db);
+        let writer_pending = Arc::clone(&pending);
+        let handle = thread::Builder::new()
+            .name("thumb-cache-writer".to_string())
+            .spawn(move || writer_loop(writer_db, writer_pending, rx))
+            .map_err(|e| format!("failed to spawn thumbnail cache writer thread: {}", e))?;
+
+        Ok(Self {
+            db: Some(db),
+            pending,
+            write_tx: Mutex::new(Some(tx)),
+            writer_handle: Mutex::new(Some(handle)),
+        })
     }
 
     /// Builds the cache key for an entry.
@@ -111,8 +161,15 @@ impl ThumbDiskCache {
 
     /// Fetches a cached thumbnail, returning `None` on any miss or failure.
     pub fn get(&self, key: &str) -> Option<RgbaImageData> {
-        let db = self.db.as_ref()?;
+        if self.db.is_none() {
+            return None;
+        }
 
+        if let Some(blob) = self.pending.lock().unwrap().get(key).cloned() {
+            return crate::decoder::decode_cached_thumb(&blob).ok();
+        }
+
+        let db = self.db.as_ref()?;
         let tx = db.begin_read().ok()?;
         let table = tx.open_table(THUMB_TABLE).ok()?;
         let guard = table.get(key).ok()??;
@@ -121,60 +178,55 @@ impl ThumbDiskCache {
         crate::decoder::decode_cached_thumb(&owned).ok()
     }
 
-    /// Stores a thumbnail in the cache.
+    /// Enqueues a thumbnail to be persisted by the batched background writer.
     pub fn put(&self, key: &str, img: &RgbaImageData) {
-        let Some(db) = self.db.as_ref() else {
+        if self.db.is_none() {
             return;
-        };
+        }
 
         let Ok(blob) = crate::decoder::encode_cached_thumb(img) else {
             log::debug!("refusing to cache thumbnail for '{}': encode failed", key);
             return;
         };
 
-        let Ok(tx) = db.begin_write() else {
-            log::debug!("thumbnail cache write aborted: could not begin transaction");
+        let key_owned = key.to_string();
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(key_owned.clone(), blob.clone());
+
+        if let Some(tx) = self.write_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(WriteCmd::Put {
+                key: key_owned,
+                blob,
+            });
+        }
+    }
+
+    /// Waits until all queued thumbnail writes have been committed to disk.
+    pub fn flush(&self) {
+        let Some(tx) = self.write_tx.lock().unwrap().clone() else {
             return;
         };
-
-        let result = tx.open_table(THUMB_TABLE).and_then(|mut table| {
-            table.insert(key, blob.as_slice())?;
-            Ok(())
-        });
-
-        match result {
-            Ok(()) => {
-                if let Err(e) = tx.commit() {
-                    log::debug!("thumbnail cache commit failed for '{}': {}", key, e);
-                }
-            }
-            Err(e) => log::debug!("thumbnail cache write failed for '{}': {}", key, e),
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        if tx.send(WriteCmd::Flush(reply_tx)).is_ok() {
+            let _ = reply_rx.recv();
         }
     }
 
     /// Drops all cached thumbnails.
     pub fn clear(&self) -> Result<(), String> {
-        let Some(db) = self.db.as_ref() else {
+        let Some(tx) = self.write_tx.lock().unwrap().clone() else {
             return Ok(());
         };
 
-        let tx = db
-            .begin_write()
-            .map_err(|e| format!("failed to begin thumbnail cache clear: {}", e))?;
-
-        let _ = tx.delete_table(THUMB_TABLE);
-        tx.open_table(THUMB_TABLE).map_err(|e| {
-            format!(
-                "failed to recreate '{}' thumbnail table: {}",
-                THUMB_TABLE.name(),
-                e
-            )
-        })?;
-
-        tx.commit()
-            .map_err(|e| format!("failed to commit thumbnail cache clear: {}", e))?;
-
-        Ok(())
+        self.pending.lock().unwrap().clear();
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        tx.send(WriteCmd::Clear(reply_tx))
+            .map_err(|_| "thumbnail cache writer thread is not running".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "thumbnail cache clear was interrupted".to_string())?
     }
 
     /// Number of thumbnails currently stored. Returns `0` when the cache is
@@ -183,6 +235,8 @@ impl ThumbDiskCache {
         let Some(db) = self.db.as_ref() else {
             return 0;
         };
+
+        self.flush();
 
         match db.begin_read() {
             Ok(tx) => match tx.open_table(THUMB_TABLE) {
@@ -200,6 +254,128 @@ impl ThumbDiskCache {
             let _ = tx.open_table(THUMB_TABLE).map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for ThumbDiskCache {
+    fn drop(&mut self) {
+        let _ = self.write_tx.lock().unwrap().take();
+        if let Some(handle) = self.writer_handle.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn commit_batch(
+    db: &redb::Database,
+    pending: &Mutex<HashMap<String, Vec<u8>>>,
+    batch: &mut HashMap<String, Vec<u8>>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+
+    let drained: Vec<(String, Vec<u8>)> = batch.drain().collect();
+    let Ok(tx) = db.begin_write() else {
+        log::debug!("thumbnail cache batch write aborted: could not begin transaction");
+        return;
+    };
+
+    let result = tx.open_table(THUMB_TABLE).and_then(|mut table| {
+        for (key, blob) in &drained {
+            table.insert(key.as_str(), blob.as_slice())?;
+        }
+        Ok(())
+    });
+
+    match result {
+        Ok(()) => {
+            if let Err(e) = tx.commit() {
+                log::debug!("thumbnail cache batch commit failed: {}", e);
+            }
+        }
+        Err(e) => log::debug!("thumbnail cache batch write failed: {}", e),
+    }
+
+    let mut pending_guard = pending.lock().unwrap();
+    for (key, blob) in drained {
+        if pending_guard.get(&key).is_some_and(|v| v == &blob) {
+            pending_guard.remove(&key);
+        }
+    }
+}
+
+fn clear_db_table(db: &redb::Database) -> Result<(), String> {
+    let tx = db
+        .begin_write()
+        .map_err(|e| format!("failed to begin thumbnail cache clear: {}", e))?;
+
+    let _ = tx.delete_table(THUMB_TABLE);
+    tx.open_table(THUMB_TABLE).map_err(|e| {
+        format!(
+            "failed to recreate '{}' thumbnail table: {}",
+            THUMB_TABLE.name(),
+            e
+        )
+    })?;
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit thumbnail cache clear: {}", e))?;
+
+    Ok(())
+}
+
+fn writer_loop(
+    db: Arc<redb::Database>,
+    pending: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    rx: crossbeam_channel::Receiver<WriteCmd>,
+) {
+    let mut batch: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        let cmd = match deadline {
+            Some(dl) => match rx.recv_deadline(dl) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => {
+                    commit_batch(&db, &pending, &mut batch);
+                    deadline = None;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+            None => rx.recv().ok(),
+        };
+
+        let Some(cmd) = cmd else {
+            commit_batch(&db, &pending, &mut batch);
+            break;
+        };
+
+        match cmd {
+            WriteCmd::Put { key, blob } => {
+                if batch.is_empty() {
+                    deadline = Some(Instant::now() + WRITE_BATCH_WINDOW);
+                }
+                batch.insert(key, blob);
+                if batch.len() >= WRITE_BATCH_MAX_ITEMS {
+                    commit_batch(&db, &pending, &mut batch);
+                    deadline = None;
+                }
+            }
+            WriteCmd::Flush(reply) => {
+                commit_batch(&db, &pending, &mut batch);
+                deadline = None;
+                let _ = reply.send(());
+            }
+            WriteCmd::Clear(reply) => {
+                batch.clear();
+                deadline = None;
+                pending.lock().unwrap().clear();
+                let res = clear_db_table(&db);
+                let _ = reply.send(res);
+            }
+        }
     }
 }
 
@@ -307,13 +483,34 @@ mod tests {
 
     #[test]
     fn put_and_get_are_no_ops_on_disabled_cache() {
-        let cache = ThumbDiskCache { db: None };
+        let cache = ThumbDiskCache::disabled();
 
         assert_eq!(cache.entry_count(), 0);
         cache.put("ignored", &opaque_image(4, 4));
         assert!(cache.get("ignored").is_none());
         assert_eq!(cache.entry_count(), 0);
         assert!(cache.clear().is_ok());
+    }
+
+    #[test]
+    fn batch_writes_persist_across_reopen() {
+        let path = unique_temp_path("batch_reopen");
+        let img = opaque_image(8, 8);
+
+        {
+            let cache = ThumbDiskCache::open_at(&path).expect("failed to open cache");
+            for i in 0..40 {
+                cache.put(&format!("batch-key-{i}"), &img);
+            }
+            // Drop flushes any remaining buffered items to disk before closing.
+        }
+
+        let reopened = ThumbDiskCache::open_at(&path).expect("failed to reopen cache");
+        assert_eq!(reopened.entry_count(), 40);
+        assert!(reopened.get("batch-key-0").is_some());
+        assert!(reopened.get("batch-key-39").is_some());
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
