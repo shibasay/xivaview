@@ -286,9 +286,19 @@ pub fn render_file_dialog(
                     );
                     ui.add_space(6.0);
 
-                    let resp = ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+                    let mut output = egui::TextEdit::singleline(input)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
                     if *focus_requested {
-                        resp.request_focus();
+                        output.response.request_focus();
+                        let stem_len = rename_stem_char_len(input, source_path.is_dir());
+                        output.state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(stem_len),
+                            ),
+                        ));
+                        output.state.store(ui.ctx(), output.response.id);
                         *focus_requested = false;
                     }
 
@@ -432,6 +442,21 @@ pub fn render_file_dialog(
     }
 
     action
+}
+
+/// Returns the character length of the editable stem portion of `name` to
+/// preselect when a rename dialog opens (Explorer-style).
+///
+/// Directories and dotfiles (e.g. `.gitignore`) select the entire name; regular
+/// files select everything before the final `.` separator.
+pub fn rename_stem_char_len(name: &str, is_dir: bool) -> usize {
+    if is_dir {
+        return name.chars().count();
+    }
+    match name.rfind('.') {
+        Some(dot_byte) if dot_byte > 0 => name[..dot_byte].chars().count(),
+        _ => name.chars().count(),
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +603,15 @@ mod tests {
         state.close();
         assert!(!state.is_open());
         assert!(matches!(state, FileDialogState::None));
+    }
+
+    #[test]
+    fn rename_stem_char_len_handles_files_japanese_dotfiles_and_dirs() {
+        assert_eq!(rename_stem_char_len("photo.png", false), 5);
+        assert_eq!(rename_stem_char_len("archive.tar.gz", false), 11);
+        assert_eq!(rename_stem_char_len("写真.jpeg", false), 2);
+        assert_eq!(rename_stem_char_len(".gitignore", false), 10);
+        assert_eq!(rename_stem_char_len("README", false), 6);
+        assert_eq!(rename_stem_char_len("v1.0_backup", true), 11);
     }
 }

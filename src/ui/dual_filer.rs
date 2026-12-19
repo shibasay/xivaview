@@ -1933,14 +1933,25 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut name).desired_width(280.0),
-                    );
+                    let mut output = egui::TextEdit::singleline(&mut name)
+                        .desired_width(280.0)
+                        .show(ui);
                     if want_focus {
-                        resp.request_focus();
+                        output.response.request_focus();
+                        let stem_len = crate::ui::file_dialogs::rename_stem_char_len(
+                            &name,
+                            target_path.is_dir(),
+                        );
+                        output.state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(stem_len),
+                            ),
+                        ));
+                        output.state.store(ui.ctx(), output.response.id);
                         want_focus = false;
                     }
-                    if resp.changed() {
+                    if output.response.changed() {
                         err = None;
                     }
 
