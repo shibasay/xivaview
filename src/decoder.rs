@@ -106,12 +106,16 @@ pub fn resize_rgba_fast(src: RgbaImageData, max_dim: u32) -> Result<RgbaImageDat
     let mut dst_img =
         fast_image_resize::images::Image::new(dst_w, dst_h, fast_image_resize::PixelType::U8x4);
 
-    let mut resizer = fast_image_resize::Resizer::new();
+    thread_local! {
+        static RESIZER: std::cell::RefCell<fast_image_resize::Resizer> =
+            std::cell::RefCell::new(fast_image_resize::Resizer::new());
+    }
+
     let opts = fast_image_resize::ResizeOptions::new().resize_alg(
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::CatmullRom),
     );
-    resizer
-        .resize(&src_img, &mut dst_img, &opts)
+    RESIZER
+        .with(|resizer| resizer.borrow_mut().resize(&src_img, &mut dst_img, &opts))
         .map_err(|e| format!("fast_image_resize failed: {}", e))?;
 
     Ok(RgbaImageData {
