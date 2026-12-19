@@ -414,6 +414,7 @@ impl XiVaViewApp {
             .unwrap_or(0);
 
         self.selected_filtered_pos = Some(new_pos);
+        self.pending_scroll_to_selection = true;
 
         if self.detached_viewer_open {
             if let Some(detached_entry) = self.detached_entry.clone() {

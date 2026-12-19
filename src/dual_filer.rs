@@ -265,10 +265,8 @@ impl FilerPaneState {
         };
 
         let keep_expanded = self.expanded_viewer;
-        let keep_name = self
-            .cursor_row()
-            .filter(|row| !row.is_parent())
-            .map(|row| row.display_name().to_string());
+        let old_cursor_pos = self.cursor_pos;
+        let had_selection = !self.selected_rows.is_empty();
         let keep_selected_names: HashSet<String> = self
             .selected_rows
             .iter()
@@ -279,19 +277,51 @@ impl FilerPaneState {
 
         let rows_before = std::mem::take(&mut self.rows);
         let filtered_before = std::mem::take(&mut self.filtered_indices);
+
+        // Candidate names in priority order: current item, then items after it
+        // (so deleting/moving selects the next item), then items before it in
+        // reverse (so deleting the last item selects the new last item).
+        let mut cursor_candidates: Vec<String> = Vec::new();
+        if let Some(cur) = old_cursor_pos.filter(|&p| p < filtered_before.len()) {
+            for &ri in &filtered_before[cur..] {
+                if let Some(row) = rows_before.get(ri).filter(|r| !r.is_parent()) {
+                    cursor_candidates.push(row.display_name().to_string());
+                }
+            }
+            for &ri in filtered_before[..cur].iter().rev() {
+                if let Some(row) = rows_before.get(ri).filter(|r| !r.is_parent()) {
+                    cursor_candidates.push(row.display_name().to_string());
+                }
+            }
+        }
+        let cursor_item_name = cursor_candidates.first().cloned();
+
         // Rebuild via navigate_to, then restore selection & view state.
         self.navigate_to(loc, false)?;
-        let _ = (rows_before, filtered_before);
 
-        if let Some(name) = keep_name {
+        let mut restored_pos: Option<usize> = None;
+        for name in &cursor_candidates {
             if let Some(pos) = self
                 .filtered_indices
                 .iter()
-                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(&name[..]))
+                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
             {
-                self.cursor_pos = Some(pos);
-                self.selection_anchor = Some(pos);
+                restored_pos = Some(pos);
+                break;
             }
+        }
+
+        let cursor_item_disappeared = cursor_item_name.as_deref().is_some_and(|orig| {
+            restored_pos
+                .and_then(|p| self.filtered_indices.get(p))
+                .and_then(|&ri| self.rows.get(ri))
+                .map(|r| r.display_name())
+                != Some(orig)
+        });
+
+        if let Some(pos) = restored_pos {
+            self.cursor_pos = Some(pos);
+            self.selection_anchor = Some(pos);
         }
 
         if !keep_selected_names.is_empty() {
@@ -305,11 +335,19 @@ impl FilerPaneState {
             }
         }
 
+        // If all previously selected items were removed (e.g. deleted or moved),
+        // select the newly focused next item so keyboard/button workflows continue smoothly.
+        if (had_selection || cursor_item_disappeared) && self.selected_rows.is_empty() {
+            if let Some(pos) = restored_pos {
+                self.select_single(pos);
+            }
+        }
+
         if keep_expanded && self.cursor_media_entry().is_some() {
             self.expanded_viewer = true;
         }
 
-        self.pending_scroll_to_cursor = false;
+        self.pending_scroll_to_cursor = cursor_item_disappeared;
         Ok(())
     }
 
@@ -1344,6 +1382,81 @@ mod tests {
                 .cursor_row()
                 .map(|r| r.display_name()),
             Some(expected_second.as_str())
+        );
+    }
+
+    #[test]
+    fn execute_delete_selects_next_item_and_handles_tail() {
+        let g = TempDirGuard::new("delete_next");
+        let dir = g.root();
+
+        for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .unwrap();
+
+        let pos_of = |pane: &FilerPaneState, name: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(name))
+                .expect("対象行が見つかりません")
+        };
+
+        // Delete middle item b.png -> next item c.png becomes focused and selected.
+        let pb = pos_of(state.pane(PaneSide::Left), "b.png");
+        state.pane_mut(PaneSide::Left).select_single(pb);
+        state.execute_delete(PaneSide::Left, &[dir.join("b.png")], true);
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some("c.png")
+        );
+        assert_eq!(
+            state.pane(PaneSide::Left).selected_file_paths(),
+            vec![dir.join("c.png")]
+        );
+
+        // Delete multiple items c.png & d.png -> next surviving item e.png is selected.
+        let pc = pos_of(state.pane(PaneSide::Left), "c.png");
+        let pd = pos_of(state.pane(PaneSide::Left), "d.png");
+        state.pane_mut(PaneSide::Left).select_single(pc);
+        state.pane_mut(PaneSide::Left).select_range(pd);
+        state.execute_delete(
+            PaneSide::Left,
+            &[dir.join("c.png"), dir.join("d.png")],
+            true,
+        );
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some("e.png")
+        );
+        assert_eq!(
+            state.pane(PaneSide::Left).selected_file_paths(),
+            vec![dir.join("e.png")]
+        );
+
+        // Delete last item e.png -> falls back to new last item a.png.
+        state.execute_delete(PaneSide::Left, &[dir.join("e.png")], true);
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some("a.png")
+        );
+        assert_eq!(
+            state.pane(PaneSide::Left).selected_file_paths(),
+            vec![dir.join("a.png")]
         );
     }
 }
