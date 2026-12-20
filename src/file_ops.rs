@@ -339,7 +339,227 @@ fn is_same_or_descendant_dir(src_dir: &Path, dest_dir: &Path) -> bool {
         .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
 }
 
+static TEMP_OP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Generates a non-colliding sibling temporary path inside `target`'s parent
+/// directory for atomic staging or rollback backups.
+fn unique_sibling_temp_path(target: &Path, tag: &str) -> Result<PathBuf, String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "親フォルダを取得できませんでした".to_string())?;
+    let pid = std::process::id();
+    for _ in 0..1_000 {
+        let seq = TEMP_OP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".xivaview_{}_{}_{}.tmp", tag, pid, seq));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("一時退避パスの生成に失敗しました".to_string())
+}
+
+/// Rejects symlinks / Windows junctions anywhere inside `path` to prevent
+/// unintended recursion or destructive operations across link targets.
+fn ensure_no_symlinks(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("項目情報の取得に失敗しました ({}): {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "シンボリックリンクまたはジャンクションは安全のため対象外です: {}",
+            path.display()
+        ));
+    }
+    if meta.file_type().is_dir() {
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| format!("フォルダの読み取りに失敗しました ({}): {}", path.display(), e))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("フォルダ項目の取得に失敗しました: {}", e))?;
+            ensure_no_symlinks(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Pre-validates a folder merge from `src` into `dst` so symlink or file-vs-dir
+/// type collisions fail cleanly before modifying any files.
+fn validate_dir_merge(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("項目情報の取得に失敗しました ({}): {}", src.display(), e))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(format!(
+            "シンボリックリンクまたはジャンクションは安全のため対象外です: {}",
+            src.display()
+        ));
+    }
+    if !src_meta.file_type().is_dir() {
+        return Err(format!("フォルダではありません: {}", src.display()));
+    }
+    if dst.exists() {
+        let dst_meta = std::fs::symlink_metadata(dst)
+            .map_err(|e| format!("宛先情報の取得に失敗しました ({}): {}", dst.display(), e))?;
+        if dst_meta.file_type().is_symlink() {
+            return Err(format!(
+                "宛先にシンボリックリンクがあるため上書きできません: {}",
+                dst.display()
+            ));
+        }
+        if !dst_meta.file_type().is_dir() {
+            return Err(format!(
+                "同名のファイルが存在するためフォルダと統合できません: {}",
+                dst.display()
+            ));
+        }
+    }
+
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("フォルダの読み取りに失敗しました ({}): {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("フォルダ項目の取得に失敗しました: {}", e))?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("ファイル種別の取得に失敗しました: {}", e))?;
+
+        if ft.is_symlink() {
+            return Err(format!(
+                "シンボリックリンクまたはジャンクションは安全のため対象外です: {}",
+                child_src.display()
+            ));
+        }
+        if ft.is_dir() {
+            validate_dir_merge(&child_src, &child_dst)?;
+        } else if child_dst.exists() {
+            let dst_meta = std::fs::symlink_metadata(&child_dst).map_err(|e| {
+                format!("宛先情報の取得に失敗しました ({}): {}", child_dst.display(), e)
+            })?;
+            if dst_meta.file_type().is_symlink() || dst_meta.file_type().is_dir() {
+                return Err(format!(
+                    "同名のフォルダまたはリンクが存在するためファイルで上書きできません: {}",
+                    child_dst.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies a single file `src` to `target` using staging + backup rename so that
+/// any failure leaves an existing `target` completely intact.
+fn copy_file_overwrite_safe(src: &Path, target: &Path) -> Result<(), String> {
+    if target.is_dir() {
+        return Err(format!(
+            "同名のフォルダが存在するためファイルで上書きできません: {}",
+            target.display()
+        ));
+    }
+
+    let tmp = unique_sibling_temp_path(target, "copy")?;
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("コピーに失敗しました ({}): {}", src.display(), e));
+    }
+
+    if !target.exists() {
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("ファイルの配置に失敗しました: {}", e));
+        }
+        return Ok(());
+    }
+
+    let backup = unique_sibling_temp_path(target, "bak")?;
+    if let Err(e) = std::fs::rename(target, &backup) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("既存ファイルの退避に失敗しました: {}", e));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::rename(&backup, target);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("上書きコピーに失敗しました: {}", e));
+    }
+
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+/// Moves a single file `src` to `target` using backup rename + rollback so that
+/// neither `src` nor an existing `target` is ever lost on failure.
+fn move_file_overwrite_safe(src: &Path, target: &Path) -> Result<(), String> {
+    if target.is_dir() {
+        return Err(format!(
+            "同名のフォルダが存在するためファイルで上書きできません: {}",
+            target.display()
+        ));
+    }
+
+    if !target.exists() {
+        if std::fs::rename(src, target).is_ok() {
+            return Ok(());
+        }
+        let tmp = unique_sibling_temp_path(target, "move")?;
+        if let Err(e) = std::fs::copy(src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("移動(コピー)に失敗しました: {}", e));
+        }
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("移動先の配置に失敗しました: {}", e));
+        }
+        if let Err(e) = std::fs::remove_file(src) {
+            let _ = std::fs::remove_file(target);
+            return Err(format!("移動元の削除に失敗しました: {}", e));
+        }
+        return Ok(());
+    }
+
+    let backup = unique_sibling_temp_path(target, "bak")?;
+    std::fs::rename(target, &backup)
+        .map_err(|e| format!("既存ファイルの退避に失敗しました: {}", e))?;
+
+    if std::fs::rename(src, target).is_ok() {
+        let _ = std::fs::remove_file(&backup);
+        return Ok(());
+    }
+
+    let tmp = match unique_sibling_temp_path(target, "move") {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = std::fs::rename(&backup, target);
+            return Err(err);
+        }
+    };
+
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::rename(&backup, target);
+        return Err(format!("上書き移動に失敗しました: {}", e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::rename(&backup, target);
+        return Err(format!("上書き移動の配置に失敗しました: {}", e));
+    }
+    if let Err(e) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(target);
+        let _ = std::fs::rename(&backup, target);
+        return Err(format!("移動元の削除に失敗しました: {}", e));
+    }
+
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    ensure_no_symlinks(src)?;
+    merge_copy_dir_inner(src, dst)
+}
+
+/// Recursively copies `src` into `dst`, keeping any non-colliding entries in
+/// `dst` untouched and safely overwriting only colliding files.
+fn merge_copy_dir_inner(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("フォルダの作成に失敗しました ({}): {}", dst.display(), e))?;
 
@@ -354,14 +574,60 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             .file_type()
             .map_err(|e| format!("ファイル種別の取得に失敗しました: {}", e))?;
 
+        if file_type.is_symlink() {
+            return Err(format!(
+                "シンボリックリンクまたはジャンクションは安全のため対象外です: {}",
+                child_src.display()
+            ));
+        }
+
         if file_type.is_dir() {
-            copy_dir_recursive(&child_src, &child_dst)?;
+            merge_copy_dir_inner(&child_src, &child_dst)?;
         } else {
-            std::fs::copy(&child_src, &child_dst)
-                .map_err(|e| format!("コピーに失敗しました ({}): {}", child_src.display(), e))?;
+            copy_file_overwrite_safe(&child_src, &child_dst)?;
         }
     }
 
+    Ok(())
+}
+
+/// Recursively merges `src` into `dst` by moving files safely and removing
+/// source directories only once they are empty (`remove_dir`).
+fn merge_move_dir_inner(src: &Path, dst: &Path) -> Result<(), String> {
+    if !dst.exists() && std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("フォルダの作成に失敗しました ({}): {}", dst.display(), e))?;
+
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("フォルダの読み取りに失敗しました ({}): {}", src.display(), e))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("フォルダ項目の取得に失敗しました: {}", e))?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("ファイル種別の取得に失敗しました: {}", e))?;
+
+        if file_type.is_symlink() {
+            return Err(format!(
+                "シンボリックリンクまたはジャンクションは安全のため対象外です: {}",
+                child_src.display()
+            ));
+        }
+
+        if file_type.is_dir() {
+            merge_move_dir_inner(&child_src, &child_dst)?;
+        } else {
+            move_file_overwrite_safe(&child_src, &child_dst)?;
+        }
+    }
+
+    std::fs::remove_dir(src)
+        .map_err(|e| format!("移動元フォルダの削除に失敗しました ({}): {}", src.display(), e))?;
     Ok(())
 }
 
@@ -455,7 +721,8 @@ pub fn move_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String>
 /// Strategy for handling a name collision during copy or move operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictResolution {
-    /// Replace the existing destination entry with the source entry.
+    /// Replace colliding destination files safely (merging directory contents so
+    /// non-colliding entries inside an existing destination folder are preserved).
     Overwrite,
     /// Save under an automatic non-colliding numbered name (e.g. `name (1).ext`).
     AutoRename,
@@ -529,8 +796,7 @@ pub fn copy_entry_with_resolution(
                 ));
             }
             if src.is_file() {
-                std::fs::copy(src, &target)
-                    .map_err(|e| format!("コピーに失敗しました: {}", e))?;
+                copy_file_overwrite_safe(src, &target)?;
                 Ok(Some(target))
             } else if src.is_dir() {
                 if is_same_or_descendant_dir(src, dest_dir) {
@@ -565,33 +831,14 @@ pub fn copy_entry_with_resolution(
             }
 
             if src.is_file() {
-                if target.is_dir() {
-                    return Err(format!(
-                        "同名のフォルダが存在するためファイルで上書きできません: {}",
-                        name
-                    ));
-                }
-                std::fs::copy(src, &target)
-                    .map_err(|e| format!("上書きコピーに失敗しました: {}", e))?;
+                copy_file_overwrite_safe(src, &target)?;
                 Ok(Some(target))
             } else if src.is_dir() {
                 if is_same_or_descendant_dir(src, dest_dir) {
                     return Err("フォルダを自分自身の配下へコピーすることはできません".to_string());
                 }
-                if target.is_file() {
-                    return Err(format!(
-                        "同名のファイルが存在するためフォルダで上書きできません: {}",
-                        name
-                    ));
-                }
-                if target.is_dir() {
-                    std::fs::remove_dir_all(&target)
-                        .map_err(|e| format!("既存フォルダの削除に失敗しました: {}", e))?;
-                }
-                if let Err(err) = copy_dir_recursive(src, &target) {
-                    let _ = std::fs::remove_dir_all(&target);
-                    return Err(err);
-                }
+                validate_dir_merge(src, &target)?;
+                merge_copy_dir_inner(src, &target)?;
                 Ok(Some(target))
             } else {
                 Err(format!("コピー元が見つかりません: {}", src.display()))
@@ -632,22 +879,15 @@ pub fn move_entry_with_resolution(
                 ));
             }
 
-            if std::fs::rename(src, &target).is_ok() {
-                return Ok(Some(target));
-            }
-
             if src.is_file() {
-                if let Err(e) = std::fs::copy(src, &target) {
-                    let _ = std::fs::remove_file(&target);
-                    return Err(format!("移動(コピー)に失敗しました: {}", e));
-                }
-                if let Err(e) = std::fs::remove_file(src) {
-                    let _ = std::fs::remove_file(&target);
-                    return Err(format!("移動元の削除に失敗しました: {}", e));
-                }
+                move_file_overwrite_safe(src, &target)?;
                 Ok(Some(target))
             } else {
-                if let Err(err) = copy_dir_recursive(src, &target) {
+                ensure_no_symlinks(src)?;
+                if std::fs::rename(src, &target).is_ok() {
+                    return Ok(Some(target));
+                }
+                if let Err(err) = merge_copy_dir_inner(src, &target) {
                     let _ = std::fs::remove_dir_all(&target);
                     return Err(format!("移動(コピー)に失敗しました: {}", err));
                 }
@@ -683,51 +923,14 @@ pub fn move_entry_with_resolution(
             }
 
             if src.is_file() {
-                if target.is_dir() {
-                    return Err(format!(
-                        "同名のフォルダが存在するためファイルで上書きできません: {}",
-                        name
-                    ));
-                }
-                if target.exists() {
-                    std::fs::remove_file(&target)
-                        .map_err(|e| format!("既存ファイルの削除に失敗しました: {}", e))?;
-                }
-                if std::fs::rename(src, &target).is_ok() {
-                    return Ok(Some(target));
-                }
-                if let Err(e) = std::fs::copy(src, &target) {
-                    let _ = std::fs::remove_file(&target);
-                    return Err(format!("上書き移動に失敗しました: {}", e));
-                }
-                if let Err(e) = std::fs::remove_file(src) {
-                    return Err(format!("移動元の削除に失敗しました: {}", e));
-                }
+                move_file_overwrite_safe(src, &target)?;
                 Ok(Some(target))
             } else if src.is_dir() {
                 if is_same_or_descendant_dir(src, dest_dir) {
                     return Err("フォルダを自分自身の配下へ移動することはできません".to_string());
                 }
-                if target.is_file() {
-                    return Err(format!(
-                        "同名のファイルが存在するためフォルダで上書きできません: {}",
-                        name
-                    ));
-                }
-                if target.is_dir() {
-                    std::fs::remove_dir_all(&target)
-                        .map_err(|e| format!("既存フォルダの削除に失敗しました: {}", e))?;
-                }
-                if std::fs::rename(src, &target).is_ok() {
-                    return Ok(Some(target));
-                }
-                if let Err(err) = copy_dir_recursive(src, &target) {
-                    let _ = std::fs::remove_dir_all(&target);
-                    return Err(format!("上書き移動に失敗しました: {}", err));
-                }
-                if let Err(e) = std::fs::remove_dir_all(src) {
-                    return Err(format!("移動元の削除に失敗しました: {}", e));
-                }
+                validate_dir_merge(src, &target)?;
+                merge_move_dir_inner(src, &target)?;
                 Ok(Some(target))
             } else {
                 Err(format!("移動元が見つかりません: {}", src.display()))
@@ -1126,5 +1329,74 @@ mod tests {
             .unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&existing).unwrap(), b"MOVED");
+    }
+
+    #[test]
+    fn folder_overwrite_merges_without_deleting_non_colliding_files() {
+        let g = TempDirGuard::new("folder_merge");
+        let root = g.root();
+        let src_root = root.join("src");
+        let dst_root = root.join("dst");
+
+        let src_album = src_root.join("album");
+        let dst_album = dst_root.join("album");
+        fs::create_dir_all(src_album.join("sub")).unwrap();
+        fs::create_dir_all(dst_album.join("sub")).unwrap();
+        fs::create_dir_all(dst_album.join("keep_sub")).unwrap();
+
+        fs::write(src_album.join("dup.png"), b"NEW_DUP").unwrap();
+        fs::write(src_album.join("added.png"), b"ADDED").unwrap();
+        fs::write(src_album.join("sub").join("inner_dup.png"), b"NEW_INNER").unwrap();
+
+        fs::write(dst_album.join("dup.png"), b"OLD_DUP").unwrap();
+        fs::write(dst_album.join("keep.png"), b"KEEP_ME").unwrap();
+        fs::write(dst_album.join("sub").join("inner_dup.png"), b"OLD_INNER").unwrap();
+        fs::write(dst_album.join("sub").join("inner_keep.png"), b"KEEP_INNER").unwrap();
+        fs::write(dst_album.join("keep_sub").join("extra.png"), b"EXTRA").unwrap();
+
+        // Merge copy: preserves keep.png, inner_keep.png, keep_sub/extra.png and overwrites duplicates.
+        copy_entry_with_resolution(&src_album, &dst_root, &ConflictResolution::Overwrite)
+            .expect("フォルダ統合コピー失敗");
+        assert_eq!(fs::read(dst_album.join("dup.png")).unwrap(), b"NEW_DUP");
+        assert_eq!(fs::read(dst_album.join("added.png")).unwrap(), b"ADDED");
+        assert_eq!(fs::read(dst_album.join("keep.png")).unwrap(), b"KEEP_ME");
+        assert_eq!(
+            fs::read(dst_album.join("sub").join("inner_dup.png")).unwrap(),
+            b"NEW_INNER"
+        );
+        assert_eq!(
+            fs::read(dst_album.join("sub").join("inner_keep.png")).unwrap(),
+            b"KEEP_INNER"
+        );
+        assert_eq!(
+            fs::read(dst_album.join("keep_sub").join("extra.png")).unwrap(),
+            b"EXTRA"
+        );
+        assert!(src_album.join("dup.png").is_file());
+
+        // Merge move: preserves destination-only files, overwrites duplicates, removes emptied src.
+        fs::write(src_album.join("dup.png"), b"MOVED_DUP").unwrap();
+        move_entry_with_resolution(&src_album, &dst_root, &ConflictResolution::Overwrite)
+            .expect("フォルダ統合移動失敗");
+        assert!(!src_album.exists());
+        assert_eq!(fs::read(dst_album.join("dup.png")).unwrap(), b"MOVED_DUP");
+        assert_eq!(fs::read(dst_album.join("keep.png")).unwrap(), b"KEEP_ME");
+        assert_eq!(
+            fs::read(dst_album.join("keep_sub").join("extra.png")).unwrap(),
+            b"EXTRA"
+        );
+
+        // Type collision (file in src vs dir in dst) is rejected before mutating dst.
+        let bad_src = src_root.join("album");
+        fs::create_dir_all(&bad_src).unwrap();
+        fs::write(bad_src.join("keep_sub"), b"not a dir").unwrap();
+        assert!(
+            copy_entry_with_resolution(&bad_src, &dst_root, &ConflictResolution::Overwrite)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(dst_album.join("keep_sub").join("extra.png")).unwrap(),
+            b"EXTRA"
+        );
     }
 }

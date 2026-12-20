@@ -2118,6 +2118,8 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                 &pending.current_src,
                 &pending.conflict_dest,
             );
+            let is_dir_merge =
+                pending.current_src.is_dir() && pending.conflict_dest.is_dir();
             let remaining_count = pending.remaining.len();
 
             egui::Window::new(format!("同名項目の確認 ({})", verb))
@@ -2136,6 +2138,17 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                             .small()
                             .color(MUTED_TEXT),
                     );
+
+                    if is_dir_merge {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "※「統合して上書き」を選ぶと、既存フォルダ内の別ファイルは保持され、同名のファイルのみ上書きされます。",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(235, 210, 140)),
+                        );
+                    }
 
                     ui.add_space(6.0);
                     ui.label("リネーム後の名前:");
@@ -2164,11 +2177,16 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
 
                     ui.add_space(8.0);
                     let cancel_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let overwrite_label = if is_dir_merge {
+                        "統合して上書き"
+                    } else {
+                        "上書き"
+                    };
                     ui.horizontal(|ui| {
                         let overwrite_btn = ui
                             .add_enabled(
                                 !same_path,
-                                egui::Button::new("上書き"),
+                                egui::Button::new(overwrite_label),
                             )
                             .on_disabled_hover_text("同一ファイルには上書きできません");
                         if overwrite_btn.clicked() {

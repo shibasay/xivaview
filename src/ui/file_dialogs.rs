@@ -490,10 +490,11 @@ pub fn render_file_dialog(
                     .unwrap_or("")
                     .to_owned();
                 let same_path = is_same_path_ci(source_path, existing_path);
+                let is_dir_merge = source_path.is_dir() && existing_path.is_dir();
 
                 ui.vertical(|ui| {
                     ui.label(format!(
-                        "{}先に同名のファイルが既に存在します:",
+                        "{}先に同名の項目が既に存在します:",
                         mode.label()
                     ));
                     ui.label(RichText::new(&file_name).strong());
@@ -502,6 +503,17 @@ pub fn render_file_dialog(
                             .size(12.0)
                             .color(Color32::GRAY),
                     );
+
+                    if is_dir_merge {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "※「統合して上書き」を選ぶと、既存フォルダ内の別ファイルは保持され、同名のファイルのみ上書きされます。",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(235, 210, 140)),
+                        );
+                    }
 
                     ui.add_space(8.0);
                     ui.label("リネーム後の名前:");
@@ -518,9 +530,14 @@ pub fn render_file_dialog(
                     }
 
                     ui.add_space(10.0);
+                    let overwrite_label = if is_dir_merge {
+                        "統合して上書き"
+                    } else {
+                        "上書き"
+                    };
                     ui.horizontal(|ui| {
                         let overwrite_btn = ui
-                            .add_enabled(!same_path, egui::Button::new("上書き"))
+                            .add_enabled(!same_path, egui::Button::new(overwrite_label))
                             .on_disabled_hover_text("同一ファイルには上書きできません");
                         if overwrite_btn.clicked() {
                             action = Some(FileDialogAction::ResolveConflict {
