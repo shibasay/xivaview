@@ -276,25 +276,27 @@ fn commit_batch(
     }
 
     let drained: Vec<(String, Vec<u8>)> = batch.drain().collect();
-    let Ok(tx) = db.begin_write() else {
-        log::debug!("thumbnail cache batch write aborted: could not begin transaction");
-        return;
-    };
+    match db.begin_write() {
+        Ok(tx) => {
+            let result = tx.open_table(THUMB_TABLE).and_then(|mut table| {
+                for (key, blob) in &drained {
+                    table.insert(key.as_str(), blob.as_slice())?;
+                }
+                Ok(())
+            });
 
-    let result = tx.open_table(THUMB_TABLE).and_then(|mut table| {
-        for (key, blob) in &drained {
-            table.insert(key.as_str(), blob.as_slice())?;
-        }
-        Ok(())
-    });
-
-    match result {
-        Ok(()) => {
-            if let Err(e) = tx.commit() {
-                log::debug!("thumbnail cache batch commit failed: {}", e);
+            match result {
+                Ok(()) => {
+                    if let Err(e) = tx.commit() {
+                        log::debug!("thumbnail cache batch commit failed: {}", e);
+                    }
+                }
+                Err(e) => log::debug!("thumbnail cache batch write failed: {}", e),
             }
         }
-        Err(e) => log::debug!("thumbnail cache batch write failed: {}", e),
+        Err(e) => {
+            log::debug!("thumbnail cache batch write aborted: could not begin transaction: {}", e);
+        }
     }
 
     let mut pending_guard = pending.lock().unwrap();
