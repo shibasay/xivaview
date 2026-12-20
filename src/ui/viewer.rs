@@ -144,6 +144,8 @@ pub enum ViewerAction {
     DeleteCurrent { permanent: bool },
     /// Quick-copy current image to the pre-configured `Insert` folder.
     QuickCopyCurrent,
+    /// Reveal the current file in Windows Explorer.
+    RevealInExplorer,
 }
 
 /// Presentation options for the viewer chrome.
@@ -435,16 +437,20 @@ pub fn render_viewer(
                         toggle_fullscreen = true;
                     }
 
-                    if !chrome.is_detached
-                        && entry.is_some_and(|e| e.source.as_file_path().is_some())
-                    {
+                    let has_file_path = entry.is_some_and(|e| e.source.as_file_path().is_some());
+
+                    if has_file_path {
                         ui.separator();
-                        if icon_button(
-                            ui,
-                            Icon::Trash,
-                            "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
-                        )
-                        .clicked()
+                        if icon_button(ui, Icon::FolderOpen, "Explorer で表示").clicked() {
+                            actions.push(ViewerAction::RevealInExplorer);
+                        }
+                        if !chrome.is_detached
+                            && icon_button(
+                                ui,
+                                Icon::Trash,
+                                "ゴミ箱へ移動 (Del)\n※ Shift+クリック または Shift+Del で完全削除",
+                            )
+                            .clicked()
                         {
                             let permanent = ctx.input(|i| i.modifiers.shift);
                             actions.push(ViewerAction::DeleteCurrent { permanent });
@@ -728,7 +734,7 @@ pub fn render_viewer(
         painter.rect_stroke(
             hud_rect,
             egui::CornerRadius::same(6),
-            egui::Stroke::new(1.0, HUD_BORDER),
+            egui::Stroke::new(1.0_f32, HUD_BORDER),
             egui::StrokeKind::Inside,
         );
 
@@ -769,7 +775,7 @@ pub fn render_viewer(
             painter.rect_stroke(
                 toast_rect,
                 egui::CornerRadius::same(6),
-                egui::Stroke::new(1.0, Color32::from_rgb(70, 195, 130)),
+                egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 195, 130)),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -898,5 +904,66 @@ mod tests {
             s.zoom_by(0.1, 0.5, center, None);
         }
         assert!(s.zoom >= 0.05);
+    }
+
+    #[test]
+    fn viewer_toolbar_renders_explorer_button_for_local_files_only() {
+        use crate::model::MediaKind;
+
+        let render_with_entry = |entry: MediaEntry, is_detached: bool| -> usize {
+            let ctx = egui::Context::default();
+            let mut state = ViewerState::default();
+            let chrome = ViewerChromeOptions {
+                is_detached,
+                index_display: "1 / 1",
+                input_blocked: false,
+            };
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_viewer(
+                        ui,
+                        ctx,
+                        &mut state,
+                        Some(&entry),
+                        ImageStatus::Loading,
+                        None,
+                        None,
+                        &chrome,
+                    );
+                });
+            });
+            output.textures_delta.set.len()
+        };
+
+        let file_entry = MediaEntry {
+            name: "sample.png".to_string(),
+            extension: "png".to_string(),
+            source: EntrySource::File(PathBuf::from("C:\\pics\\sample.png")),
+            kind: MediaKind::Image,
+            size: 1024,
+            modified_unix: 0,
+        };
+        let archive_entry = MediaEntry {
+            name: "inside.png".to_string(),
+            extension: "png".to_string(),
+            source: EntrySource::ArchiveEntry {
+                archive: PathBuf::from("C:\\pics\\pack.zip"),
+                inner_path: "inside.png".to_string(),
+            },
+            kind: MediaKind::Image,
+            size: 1024,
+            modified_unix: 0,
+        };
+
+        // Detached viewer has only the Explorer icon extra for local files
+        // (Trash and PopOutDetached are hidden when detached).
+        let detached_file_textures = render_with_entry(file_entry.clone(), true);
+        let detached_archive_textures = render_with_entry(archive_entry.clone(), true);
+        assert_eq!(detached_file_textures, detached_archive_textures + 1);
+
+        // In-window viewer also renders cleanly with both FolderOpen and Trash.
+        let main_file_textures = render_with_entry(file_entry, false);
+        let main_archive_textures = render_with_entry(archive_entry, false);
+        assert_eq!(main_file_textures, main_archive_textures + 2);
     }
 }

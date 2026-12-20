@@ -117,12 +117,19 @@ impl ImageManager {
         }
 
         let meta_ctx = ctx.clone();
+        let meta_generation = Arc::clone(&generation);
         let meta_worker = thread::Builder::new()
             .name("exif".to_string())
             .spawn(move || {
                 let _guard = ComStaGuard::init();
                 while let Ok(job) = meta_job_rx.recv() {
+                    if job.generation != meta_generation.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let metadata = extract_metadata(&job.entry);
+                    if job.generation != meta_generation.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let _ = meta_result_tx.send(MetaResult {
                         source: job.entry.source,
                         generation: job.generation,

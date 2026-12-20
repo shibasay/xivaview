@@ -4,7 +4,7 @@
 //! writes (e.g. batch copies or image generation) coalesce cleanly into a single
 //! UI refresh. Non-Windows platforms compile as a harmless no-op.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -34,8 +34,8 @@ impl DirWatcher {
     }
 
     /// Updates the watched directory. Calling with the same path is a cheap no-op.
-    pub fn set_path(&mut self, path: Option<PathBuf>) {
-        let same = match (&self.watched_path, &path) {
+    pub fn set_path(&mut self, path: Option<&Path>) {
+        let same = match (self.watched_path.as_deref(), path) {
             (None, None) => true,
             (Some(a), Some(b)) => a
                 .to_string_lossy()
@@ -48,9 +48,10 @@ impl DirWatcher {
 
         self.stop_worker();
         self.dirty.store(false, Ordering::Release);
-        self.watched_path = path.clone();
+        let owned = path.map(Path::to_path_buf);
+        self.watched_path = owned.clone();
 
-        if let Some(dir) = path.filter(|p| p.is_dir()) {
+        if let Some(dir) = owned.filter(|p| p.is_dir()) {
             self.start_worker(dir);
         }
     }
@@ -219,7 +220,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut watcher = DirWatcher::new(ctx);
-        watcher.set_path(Some(dir.clone()));
+        watcher.set_path(Some(dir.as_path()));
 
         // Give the watcher thread a moment to arm FindFirstChangeNotificationW.
         thread::sleep(Duration::from_millis(80));

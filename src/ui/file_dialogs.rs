@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Color32, RichText};
 
-use crate::file_ops::DeleteMode;
+use crate::file_ops::{ConflictResolution, DeleteMode, is_same_path_ci, suggest_unique_filename};
 
 /// Colour used for inline error messages inside dialogs.
 const ERROR_COLOR: Color32 = Color32::from_rgb(255, 110, 110);
@@ -59,6 +59,16 @@ pub enum FileDialogState {
         display_name: String,
         error: Option<String>,
     },
+    /// Confirmation modal when copy/move target already has a same-named entry.
+    ConfirmConflict {
+        mode: TransferMode,
+        source_path: PathBuf,
+        dest_dir: PathBuf,
+        existing_path: PathBuf,
+        rename_input: String,
+        from_clipboard: bool,
+        error: Option<String>,
+    },
 }
 
 impl FileDialogState {
@@ -104,12 +114,34 @@ impl FileDialogState {
         };
     }
 
+    /// Opens the filename-conflict confirmation dialog for a copy/move operation.
+    pub fn open_conflict(
+        &mut self,
+        mode: TransferMode,
+        source_path: PathBuf,
+        dest_dir: PathBuf,
+        existing_path: PathBuf,
+        from_clipboard: bool,
+    ) {
+        let rename_input = suggest_unique_filename(&source_path, &dest_dir);
+        *self = Self::ConfirmConflict {
+            mode,
+            source_path,
+            dest_dir,
+            existing_path,
+            rename_input,
+            from_clipboard,
+            error: None,
+        };
+    }
+
     /// Attaches an error message to whichever dialog is currently open.
     pub fn set_error(&mut self, msg: String) {
         match self {
             Self::ConfirmDelete { error, .. }
             | Self::Rename { error, .. }
-            | Self::ChooseTransferDest { error, .. } => *error = Some(msg),
+            | Self::ChooseTransferDest { error, .. }
+            | Self::ConfirmConflict { error, .. } => *error = Some(msg),
             Self::None => {}
         }
     }
@@ -122,6 +154,13 @@ pub enum FileDialogAction {
     ExecuteRename { path: PathBuf, new_name: String },
     ExecuteTransfer { mode: TransferMode, src: PathBuf, dest_dir: PathBuf },
     PickFolderForTransfer { mode: TransferMode, src: PathBuf },
+    ResolveConflict {
+        mode: TransferMode,
+        src: PathBuf,
+        dest_dir: PathBuf,
+        resolution: ConflictResolution,
+        from_clipboard: bool,
+    },
 }
 
 /// Renders the currently open modal file dialog and returns any user action.
@@ -173,6 +212,9 @@ pub fn render_file_dialog(
         FileDialogState::Rename { .. } => "名前の変更".to_owned(),
         FileDialogState::ChooseTransferDest { mode, .. } => {
             format!("フォルダへ{}", mode.label())
+        }
+        FileDialogState::ConfirmConflict { mode, .. } => {
+            format!("同名ファイルの確認 ({})", mode.label())
         }
         FileDialogState::None => String::new(),
     };
@@ -286,9 +328,19 @@ pub fn render_file_dialog(
                     );
                     ui.add_space(6.0);
 
-                    let resp = ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+                    let mut output = egui::TextEdit::singleline(input)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
                     if *focus_requested {
-                        resp.request_focus();
+                        output.response.request_focus();
+                        let stem_len = rename_stem_char_len(input, source_path.is_dir());
+                        output.state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(stem_len),
+                            ),
+                        ));
+                        output.state.store(ui.ctx(), output.response.id);
                         *focus_requested = false;
                     }
 
@@ -423,6 +475,101 @@ pub fn render_file_dialog(
                 });
             }
 
+            FileDialogState::ConfirmConflict {
+                mode,
+                source_path,
+                dest_dir,
+                existing_path,
+                rename_input,
+                from_clipboard,
+                error,
+            } => {
+                let file_name = source_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let same_path = is_same_path_ci(source_path, existing_path);
+                let is_dir_merge = source_path.is_dir() && existing_path.is_dir();
+
+                ui.vertical(|ui| {
+                    ui.label(format!(
+                        "{}先に同名の項目が既に存在します:",
+                        mode.label()
+                    ));
+                    ui.label(RichText::new(&file_name).strong());
+                    ui.label(
+                        RichText::new(dest_dir.display().to_string())
+                            .size(12.0)
+                            .color(Color32::GRAY),
+                    );
+
+                    if is_dir_merge {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "※「統合して上書き」を選ぶと、既存フォルダ内の別ファイルは保持され、同名のファイルのみ上書きされます。",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(235, 210, 140)),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label("リネーム後の名前:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(rename_input).desired_width(f32::INFINITY),
+                    );
+                    if resp.changed() {
+                        *error = None;
+                    }
+
+                    if let Some(err) = error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err.as_str()).color(ERROR_COLOR));
+                    }
+
+                    ui.add_space(10.0);
+                    let overwrite_label = if is_dir_merge {
+                        "統合して上書き"
+                    } else {
+                        "上書き"
+                    };
+                    ui.horizontal(|ui| {
+                        let overwrite_btn = ui
+                            .add_enabled(!same_path, egui::Button::new(overwrite_label))
+                            .on_disabled_hover_text("同一ファイルには上書きできません");
+                        if overwrite_btn.clicked() {
+                            action = Some(FileDialogAction::ResolveConflict {
+                                mode: *mode,
+                                src: source_path.clone(),
+                                dest_dir: dest_dir.clone(),
+                                resolution: ConflictResolution::Overwrite,
+                                from_clipboard: *from_clipboard,
+                            });
+                        }
+                        if ui.button("リネーム").clicked() {
+                            action = Some(FileDialogAction::ResolveConflict {
+                                mode: *mode,
+                                src: source_path.clone(),
+                                dest_dir: dest_dir.clone(),
+                                resolution: ConflictResolution::RenameTo(rename_input.clone()),
+                                from_clipboard: *from_clipboard,
+                            });
+                        }
+                        if ui.button("スキップ (Esc)").clicked() || esc_pressed {
+                            action = Some(FileDialogAction::ResolveConflict {
+                                mode: *mode,
+                                src: source_path.clone(),
+                                dest_dir: dest_dir.clone(),
+                                resolution: ConflictResolution::Skip,
+                                from_clipboard: *from_clipboard,
+                            });
+                        }
+                    });
+                });
+            }
+
             FileDialogState::None => {}
             }
         });
@@ -432,6 +579,21 @@ pub fn render_file_dialog(
     }
 
     action
+}
+
+/// Returns the character length of the editable stem portion of `name` to
+/// preselect when a rename dialog opens (Explorer-style).
+///
+/// Directories and dotfiles (e.g. `.gitignore`) select the entire name; regular
+/// files select everything before the final `.` separator.
+pub fn rename_stem_char_len(name: &str, is_dir: bool) -> usize {
+    if is_dir {
+        return name.chars().count();
+    }
+    match name.rfind('.') {
+        Some(dot_byte) if dot_byte > 0 => name[..dot_byte].chars().count(),
+        _ => name.chars().count(),
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +740,49 @@ mod tests {
         state.close();
         assert!(!state.is_open());
         assert!(matches!(state, FileDialogState::None));
+    }
+
+    #[test]
+    fn rename_stem_char_len_handles_files_japanese_dotfiles_and_dirs() {
+        assert_eq!(rename_stem_char_len("photo.png", false), 5);
+        assert_eq!(rename_stem_char_len("archive.tar.gz", false), 11);
+        assert_eq!(rename_stem_char_len("写真.jpeg", false), 2);
+        assert_eq!(rename_stem_char_len(".gitignore", false), 10);
+        assert_eq!(rename_stem_char_len("README", false), 6);
+        assert_eq!(rename_stem_char_len("v1.0_backup", true), 11);
+    }
+
+    #[test]
+    fn open_conflict_populates_suggested_rename() {
+        let dir = std::env::temp_dir().join(format!("xivaview_dlg_conf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("dup.png");
+        std::fs::write(&existing, b"old").unwrap();
+
+        let mut state = FileDialogState::default();
+        state.open_conflict(
+            TransferMode::Copy,
+            PathBuf::from("C:\\other\\dup.png"),
+            dir.clone(),
+            existing.clone(),
+            true,
+        );
+        assert!(state.is_open());
+        match &state {
+            FileDialogState::ConfirmConflict {
+                mode,
+                rename_input,
+                from_clipboard,
+                ..
+            } => {
+                assert_eq!(*mode, TransferMode::Copy);
+                assert_eq!(rename_input, "dup (1).png");
+                assert!(*from_clipboard);
+            }
+            other => panic!("expected ConfirmConflict, got {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

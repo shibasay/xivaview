@@ -79,11 +79,12 @@ struct PaneEvents {
     sync_side: Option<PaneSide>,
     transfer_paths: Option<(Vec<PathBuf>, PaneSide, bool)>,
     delete: Option<(PaneSide, Vec<PathBuf>, bool)>,
+    create_new_folder: Option<(PaneSide, PathBuf)>,
     open_dialog: Option<DualFilerDialog>,
     expand_viewer: Option<(PaneSide, bool)>,
     sort: Option<(PaneSide, SortKey, SortOrder)>,
     start_drag: Option<(PaneSide, Vec<PathBuf>)>,
-    drop_request: Option<(PaneSide, PaneSide, bool)>,
+    drop_request: Option<(PaneSide, Vec<PathBuf>, bool)>,
     set_active: Option<PaneSide>,
 }
 
@@ -129,7 +130,20 @@ fn apply_events(state: &mut DualFilerState, events: PaneEvents) {
     }
 
     if let Some((side, paths, permanent)) = events.delete {
-        state.execute_delete(side, &paths, permanent);
+        if !paths.is_empty() {
+            state.dialog = DualFilerDialog::ConfirmDelete {
+                side,
+                paths,
+                permanent,
+                confirm_checked: false,
+            };
+        }
+    }
+
+    if let Some((side, parent_dir)) = events.create_new_folder {
+        if let Err(err) = state.execute_new_folder_default(side, &parent_dir) {
+            state.status_message = err;
+        }
     }
 
     if let Some(dialog) = events.open_dialog {
@@ -156,14 +170,10 @@ fn apply_events(state: &mut DualFilerState, events: PaneEvents) {
         }
     }
 
-    if let Some((_target_side, _source_side, is_copy)) = events.drop_request {
-        let paths = state
-            .drag_payload
-            .as_ref()
-            .map(|p| p.paths.clone())
-            .unwrap_or_default();
-        let verb = if is_copy { "コピー" } else { "移動" };
-        state.status_message = format!("{} 件を{}します...", paths.len(), verb);
+    if let Some((source_side, paths, is_copy)) = events.drop_request {
+        if !paths.is_empty() {
+            state.transfer_paths(&paths, source_side, !is_copy);
+        }
     }
 
     if let Some(side) = events.set_active {
@@ -515,9 +525,9 @@ fn render_pane_side(
 
     // Active-pane accent border.
     let border = if is_active {
-        egui::Stroke::new(1.5, ACTIVE_ACCENT)
+        egui::Stroke::new(1.5_f32, ACTIVE_ACCENT)
     } else {
-        egui::Stroke::new(1.0, Color32::from_gray(58))
+        egui::Stroke::new(1.0_f32, Color32::from_gray(58))
     };
     ui.painter()
         .rect_stroke(pane_rect, egui::CornerRadius::same(4), border, egui::StrokeKind::Inside);
@@ -531,6 +541,7 @@ fn render_pane_side(
             state,
             image_manager,
             thumb_manager,
+            actions,
             events,
             side,
             any_other_modal_open,
@@ -686,7 +697,7 @@ fn render_vertical_splitter(ui: &mut egui::Ui, id_salt: &str, rect: egui::Rect) 
     let x = rect.center().x;
     ui.painter().line_segment(
         [egui::pos2(x, rect.top() + 4.0), egui::pos2(x, rect.bottom() - 4.0)],
-        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0 }, line_color),
+        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0_f32 }, line_color),
     );
     if resp.dragged() {
         resp.drag_delta().x
@@ -711,7 +722,7 @@ fn render_horizontal_splitter(ui: &mut egui::Ui, id_salt: &str, rect: egui::Rect
     let y = rect.center().y;
     ui.painter().line_segment(
         [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
-        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0 }, line_color),
+        egui::Stroke::new(if resp.hovered() || resp.dragged() { 2.0 } else { 1.0_f32 }, line_color),
     );
     if resp.dragged() {
         resp.drag_delta().y
@@ -880,7 +891,7 @@ fn render_inner_column(
         child.painter().rect_stroke(
             list_rect.shrink(1.0),
             egui::CornerRadius::same(4),
-            egui::Stroke::new(2.0, ACTIVE_ACCENT),
+            egui::Stroke::new(2.0_f32, ACTIVE_ACCENT),
             egui::StrokeKind::Inside,
         );
     }
@@ -911,7 +922,7 @@ fn render_preview_card(
     painter.rect_stroke(
         rect,
         egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, CARD_BORDER),
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -1027,7 +1038,7 @@ fn render_favorites_and_drives(
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(4),
-        egui::Stroke::new(1.0, CARD_BORDER),
+        egui::Stroke::new(1.0_f32, CARD_BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -1269,7 +1280,7 @@ fn render_row(
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
-            egui::Stroke::new(1.0, ACTIVE_ACCENT.linear_multiply(0.75)),
+            egui::Stroke::new(1.0_f32, ACTIVE_ACCENT.linear_multiply(0.75)),
             egui::StrokeKind::Inside,
         );
     }
@@ -1448,15 +1459,16 @@ fn render_row(
 
     if resp.clicked() {
         events.set_active = Some(side);
-        let mods = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+        let mods = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
         match row {
             FilerRow::ParentDir => {
                 pane.cursor_pos = Some(filtered_pos);
                 pane.selected_rows.clear();
+                pane.selection_anchor = None;
             }
             _ => {
                 if mods.1 {
-                    pane.select_range(filtered_pos);
+                    pane.select_range_with_mode(filtered_pos, mods.0);
                 } else if mods.0 {
                     pane.toggle_select(filtered_pos);
                 } else {
@@ -1541,7 +1553,7 @@ fn render_center_bar(
     ui.painter().rect_stroke(
         pane_rect,
         egui::CornerRadius::same(4),
-        egui::Stroke::new(1.0, Color32::from_gray(52)),
+        egui::Stroke::new(1.0_f32, Color32::from_gray(52)),
         egui::StrokeKind::Inside,
     );
 
@@ -1644,7 +1656,7 @@ fn render_center_bar(
                     is_folder_pane,
                     egui::Button::new("新規フォルダ").min_size(btn_size),
                 )
-                .on_hover_text("新規フォルダ作成 (F7)")
+                .on_hover_text("「新規フォルダ」を作成 (F7)")
                 .clicked()
             {
                 if let Some(dir) = state
@@ -1652,13 +1664,7 @@ fn render_center_bar(
                     .current_folder_path()
                     .map(|p| p.to_path_buf())
                 {
-                    events.open_dialog = Some(DualFilerDialog::NewFolder {
-                        side: state.active_side,
-                        parent_dir: dir,
-                        folder_name: String::new(),
-                        error: None,
-                        focus_requested: true,
-                    });
+                    events.create_new_folder = Some((state.active_side, dir));
                 }
             }
         },
@@ -1675,7 +1681,7 @@ fn render_center_bar(
                     has_selection,
                     egui::Button::new(egui::RichText::new("Del").color(WARN_RED))
                         .min_size(btn_size)
-                        .stroke(egui::Stroke::new(1.2, WARN_RED)),
+                        .stroke(egui::Stroke::new(1.2_f32, WARN_RED)),
                 )
                 .on_hover_text("ゴミ箱へ移動 (Del)\n※ Shift+クリックで完全削除");
             if del.clicked() {
@@ -1742,6 +1748,7 @@ fn render_expanded_pane(
     state: &mut DualFilerState,
     image_manager: &mut ImageManager,
     thumb_manager: &mut ThumbManager,
+    actions: &mut Vec<DualFilerUiAction>,
     events: &mut PaneEvents,
     side: PaneSide,
     any_other_modal_open: bool,
@@ -1811,6 +1818,11 @@ fn render_expanded_pane(
                     events.delete = Some((side, paths, permanent));
                 }
             }
+            crate::ui::viewer::ViewerAction::RevealInExplorer => {
+                if let Some(path) = entry.source.as_file_path() {
+                    actions.push(DualFilerUiAction::RevealInExplorer(path.to_path_buf()));
+                }
+            }
             _ => {}
         }
     }
@@ -1874,7 +1886,7 @@ fn handle_drag_drop(
 
     egui::Area::new(egui::Id::new("dual_filer_drag_badge"))
         .order(egui::Order::Tooltip)
-        .default_pos(badge_pos)
+        .fixed_pos(badge_pos)
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(if is_copy {
@@ -1882,7 +1894,7 @@ fn handle_drag_drop(
                 } else {
                     Color32::from_rgb(28, 60, 120)
                 })
-                .stroke(egui::Stroke::new(1.0, ACTIVE_ACCENT))
+                .stroke(egui::Stroke::new(1.0_f32, ACTIVE_ACCENT))
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(badge_text).color(Color32::WHITE));
                 });
@@ -1891,8 +1903,7 @@ fn handle_drag_drop(
     // Drop handling.
     if ctx.input(|i| i.pointer.any_released()) {
         if hovering_target {
-            let target_side = payload.source_side.opposite();
-            events.drop_request = Some((target_side, payload.source_side, is_copy));
+            events.drop_request = Some((payload.source_side, payload.paths, is_copy));
         }
         state.drag_payload = None;
     }
@@ -1910,16 +1921,39 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
             target_path,
             new_name,
             error,
-            ..
+            focus_requested,
         } => {
             let mut name = new_name;
-            let err = error;
+            let mut want_focus = focus_requested;
+            let mut err = error;
             let mut action: Option<DialogOutcome> = None;
 
             egui::Window::new("リネーム")
                 .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut name));
+                    let mut output = egui::TextEdit::singleline(&mut name)
+                        .desired_width(280.0)
+                        .show(ui);
+                    if want_focus {
+                        output.response.request_focus();
+                        let stem_len = crate::ui::file_dialogs::rename_stem_char_len(
+                            &name,
+                            target_path.is_dir(),
+                        );
+                        output.state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(stem_len),
+                            ),
+                        ));
+                        output.state.store(ui.ctx(), output.response.id);
+                        want_focus = false;
+                    }
+                    if output.response.changed() {
+                        err = None;
+                    }
 
                     if let Some(msg) = err.as_deref() {
                         ui.colored_label(Color32::LIGHT_RED, msg);
@@ -1928,86 +1962,59 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                     let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-                    if ui.button("OK").clicked() || enter {
-                        action = Some(DialogOutcome::Rename {
-                            side,
-                            target_path,
-                            name,
-                        });
-                    }
-                    if ui.button("キャンセル").clicked() || cancel {
-                        action = Some(DialogOutcome::Cancel);
-                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK (Enter)").clicked() || enter {
+                            action = Some(DialogOutcome::Rename {
+                                side,
+                                target_path: target_path.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                        if ui.button("キャンセル (Esc)").clicked() || cancel {
+                            action = Some(DialogOutcome::Cancel);
+                        }
+                    });
                 });
 
             match action {
                 Some(DialogOutcome::Rename {
                     side,
                     target_path,
-                    name,
-                }) => match state.execute_rename(side, &target_path, &name) {
+                    name: submitted,
+                }) => match state.execute_rename(side, &target_path, &submitted) {
                     Ok(msg) => {
                         state.status_message = msg;
                         state.dialog = DualFilerDialog::None;
                     }
-                    Err(err) => set_dialog_error(state, &err),
+                    Err(err_msg) => {
+                        if let DualFilerDialog::Rename {
+                            new_name: stored_name,
+                            error: stored_err,
+                            focus_requested: stored_focus,
+                            ..
+                        } = &mut state.dialog
+                        {
+                            *stored_name = submitted;
+                            *stored_err = Some(err_msg);
+                            *stored_focus = want_focus;
+                        }
+                    }
                 },
                 Some(DialogOutcome::Cancel) => state.dialog = DualFilerDialog::None,
-                None => {}
-                _ => {}
-            }
-        }
-
-        DualFilerDialog::NewFolder {
-            side,
-            parent_dir,
-            folder_name,
-            error,
-            ..
-        } => {
-            let mut name = folder_name;
-            let err = error;
-            let mut action: Option<DialogOutcome> = None;
-
-            egui::Window::new("新規フォルダ")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut name));
-
-                    if let Some(msg) = err.as_deref() {
-                        ui.colored_label(Color32::LIGHT_RED, msg);
+                None => {
+                    if let DualFilerDialog::Rename {
+                        new_name: stored_name,
+                        error: stored_err,
+                        focus_requested: stored_focus,
+                        ..
+                    } = &mut state.dialog
+                    {
+                        *stored_name = name;
+                        *stored_err = err;
+                        *stored_focus = want_focus;
                     }
-
-                    let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-
-                    if ui.button("OK").clicked() || enter {
-                        action = Some(DialogOutcome::NewFolder {
-                            side,
-                            parent_dir,
-                            name,
-                        });
-                    }
-                    if ui.button("キャンセル").clicked() || cancel {
-                        action = Some(DialogOutcome::Cancel);
-                    }
-                });
-
-            match action {
-                Some(DialogOutcome::NewFolder {
-                    side,
-                    parent_dir,
-                    name,
-                }) => match state.execute_new_folder(side, &parent_dir, &name) {
-                    Ok(msg) => {
-                        state.status_message = msg;
-                        state.dialog = DualFilerDialog::None;
-                    }
-                    Err(err) => set_dialog_error(state, &err),
-                },
-                Some(DialogOutcome::Cancel) => state.dialog = DualFilerDialog::None,
-                None => {}
-                _ => {}
+                }
             }
         }
 
@@ -2034,8 +2041,10 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
 
             egui::Window::new(title)
                 .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("{} {} 件の項目をしますか？", paths.len(), verb));
+                    ui.label(format!("{} 件の項目を{}しますか？", paths.len(), verb));
 
                     ui.add_space(4.0);
                     ui.separator();
@@ -2057,19 +2066,26 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
                             &mut checked,
                             "完全に削除することを理解しました（元に戻せません）",
                         );
-                        if ui
-                            .add_enabled(checked, egui::Button::new("完全に削除"))
-                            .clicked()
-                        {
-                            confirmed = true;
-                        }
-                    } else if ui.button("ゴミ箱へ移動").clicked() {
-                        confirmed = true;
+                        ui.add_space(4.0);
                     }
 
-                    if ui.button("キャンセル").clicked() {
-                        cancelled = true;
-                    }
+                    let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    ui.horizontal(|ui| {
+                        if permanent {
+                            if ui
+                                .add_enabled(checked, egui::Button::new("完全に削除"))
+                                .clicked()
+                            {
+                                confirmed = true;
+                            }
+                        } else if ui.button("ゴミ箱へ移動").clicked() {
+                            confirmed = true;
+                        }
+
+                        if ui.button("キャンセル (Esc)").clicked() || cancel {
+                            cancelled = true;
+                        }
+                    });
                 });
 
             if confirmed {
@@ -2085,6 +2101,127 @@ pub fn render_dual_filer_dialogs(ctx: &egui::Context, state: &mut DualFilerState
             }
         }
 
+        DualFilerDialog::ConfirmConflict(pending) => {
+            let mut rename_input = pending.rename_input.clone();
+            let mut apply_to_all = pending.apply_to_all;
+            let mut err = pending.error.clone();
+            let mut chosen: Option<crate::file_ops::ConflictResolution> = None;
+            let mut cancelled = false;
+
+            let verb = if pending.is_move { "移動" } else { "コピー" };
+            let file_name = pending
+                .current_src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| pending.current_src.display().to_string());
+            let same_path = crate::file_ops::is_same_path_ci(
+                &pending.current_src,
+                &pending.conflict_dest,
+            );
+            let is_dir_merge =
+                pending.current_src.is_dir() && pending.conflict_dest.is_dir();
+            let remaining_count = pending.remaining.len();
+
+            egui::Window::new(format!("同名項目の確認 ({})", verb))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label(format!(
+                        "{}先に同名の項目が既に存在します:",
+                        verb
+                    ));
+                    ui.label(egui::RichText::new(&file_name).strong());
+                    ui.label(
+                        egui::RichText::new(pending.dest_dir.display().to_string())
+                            .small()
+                            .color(MUTED_TEXT),
+                    );
+
+                    if is_dir_merge {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "※「統合して上書き」を選ぶと、既存フォルダ内の別ファイルは保持され、同名のファイルのみ上書きされます。",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(235, 210, 140)),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label("リネーム後の名前:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut rename_input).desired_width(320.0),
+                    );
+                    if resp.changed() {
+                        err = None;
+                    }
+
+                    if remaining_count > 0 {
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut apply_to_all,
+                            format!(
+                                "以降の重複にも同じ操作を適用（残り {} 件）",
+                                remaining_count
+                            ),
+                        );
+                    }
+
+                    if let Some(msg) = err.as_deref() {
+                        ui.add_space(4.0);
+                        ui.colored_label(Color32::LIGHT_RED, msg);
+                    }
+
+                    ui.add_space(8.0);
+                    let cancel_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let overwrite_label = if is_dir_merge {
+                        "統合して上書き"
+                    } else {
+                        "上書き"
+                    };
+                    ui.horizontal(|ui| {
+                        let overwrite_btn = ui
+                            .add_enabled(
+                                !same_path,
+                                egui::Button::new(overwrite_label),
+                            )
+                            .on_disabled_hover_text("同一ファイルには上書きできません");
+                        if overwrite_btn.clicked() {
+                            chosen = Some(crate::file_ops::ConflictResolution::Overwrite);
+                        }
+                        if ui.button("リネーム").clicked() {
+                            chosen = Some(crate::file_ops::ConflictResolution::RenameTo(
+                                rename_input.clone(),
+                            ));
+                        }
+                        if ui.button("スキップ").clicked() {
+                            chosen = Some(crate::file_ops::ConflictResolution::Skip);
+                        }
+                        if ui.button("キャンセル (Esc)").clicked() || cancel_key {
+                            cancelled = true;
+                        }
+                    });
+                });
+
+            if let Some(resolution) = chosen {
+                if let DualFilerDialog::ConfirmConflict(ref mut p) = state.dialog {
+                    p.rename_input = rename_input;
+                    p.apply_to_all = apply_to_all;
+                    p.error = err;
+                }
+                state.resolve_transfer_conflict(resolution, apply_to_all);
+            } else if cancelled {
+                state.cancel_transfer_conflict();
+            } else if let DualFilerDialog::ConfirmConflict(ref mut p) = state.dialog {
+                p.rename_input = rename_input;
+                p.apply_to_all = apply_to_all;
+                p.error = err;
+            }
+        }
+
         DualFilerDialog::None => {}
     }
 }
@@ -2095,19 +2232,181 @@ enum DialogOutcome {
         target_path: PathBuf,
         name: String,
     },
-    NewFolder {
-        side: PaneSide,
-        parent_dir: PathBuf,
-        name: String,
-    },
     Cancel,
 }
 
-fn set_dialog_error(state: &mut DualFilerState, err: &str) {
-    match &mut state.dialog {
-        DualFilerDialog::Rename { error, .. } | DualFilerDialog::NewFolder { error, .. } => {
-            *error = Some(err.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn rename_dialog_accepts_keyboard_input_and_persists_across_frames() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "xivaview_ui_rename_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("old.png");
+        fs::write(&src, b"img").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.clone()), true)
+            .unwrap();
+        state.dialog = DualFilerDialog::Rename {
+            side: PaneSide::Left,
+            target_path: src.clone(),
+            new_name: "old.png".to_string(),
+            error: None,
+            focus_requested: true,
+        };
+
+        let ctx = egui::Context::default();
+
+        // Frame 1: requests focus on the TextEdit.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+        match &state.dialog {
+            DualFilerDialog::Rename {
+                focus_requested, ..
+            } => assert!(!focus_requested, "focus_requested should be cleared after frame 1"),
+            other => panic!("expected Rename dialog, got {:?}", other),
         }
-        _ => {}
+
+        // Frame 2: type text into the focused TextEdit.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Text("_v2".to_string()));
+        let _ = ctx.run(input, |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+
+        // Frame 3: idle frame must retain the edited text (not reset it).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+        let edited_name = match &state.dialog {
+            DualFilerDialog::Rename { new_name, .. } => new_name.clone(),
+            other => panic!("expected Rename dialog, got {:?}", other),
+        };
+        assert!(
+            edited_name.contains("_v2"),
+            "expected typed text to persist, got {:?}",
+            edited_name
+        );
+
+        // Frame 4: pressing Enter submits the rename and closes the dialog.
+        let mut submit = egui::RawInput::default();
+        submit.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(submit, |ctx| {
+            render_dual_filer_dialogs(ctx, &mut state);
+        });
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert!(dir.join(&edited_name).is_file());
+        assert!(!src.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_request_executes_move_and_copy_transfer() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "xivaview_ui_dnd_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let left_dir = base.join("left");
+        let right_dir = base.join("right");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&left_dir).unwrap();
+        fs::create_dir_all(&right_dir).unwrap();
+        let photo = left_dir.join("dragged.png");
+        fs::write(&photo, b"img").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(left_dir.clone()), true)
+            .unwrap();
+        state
+            .pane_mut(PaneSide::Right)
+            .navigate_to(BrowseLocation::Folder(right_dir.clone()), true)
+            .unwrap();
+
+        // Copy via Ctrl+drop
+        let mut events = PaneEvents::default();
+        events.drop_request = Some((PaneSide::Left, vec![photo.clone()], true));
+        apply_events(&mut state, events);
+        assert!(photo.is_file());
+        assert!(right_dir.join("dragged.png").is_file());
+
+        // Move via normal drop
+        let photo2 = left_dir.join("moved.png");
+        fs::write(&photo2, b"img2").unwrap();
+        let mut events = PaneEvents::default();
+        events.drop_request = Some((PaneSide::Left, vec![photo2.clone()], false));
+        apply_events(&mut state, events);
+        assert!(!photo2.exists());
+        assert!(right_dir.join("moved.png").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_event_opens_confirm_dialog_instead_of_immediate_delete() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "xivaview_ui_del_confirm_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("keep.png");
+        fs::write(&file, b"img").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.clone()), true)
+            .unwrap();
+
+        let mut events = PaneEvents::default();
+        events.delete = Some((PaneSide::Left, vec![file.clone()], true));
+        apply_events(&mut state, events);
+
+        assert!(file.is_file(), "file must not be deleted before confirmation");
+        match &state.dialog {
+            DualFilerDialog::ConfirmDelete {
+                side,
+                paths,
+                permanent,
+                confirm_checked,
+            } => {
+                assert_eq!(*side, PaneSide::Left);
+                assert_eq!(paths, &vec![file.clone()]);
+                assert!(*permanent);
+                assert!(!confirm_checked);
+            }
+            other => panic!("expected ConfirmDelete dialog, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

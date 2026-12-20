@@ -209,7 +209,7 @@ fn render_card(
     } else {
         CARD_BORDER
     };
-    let border_width = if is_selected || is_cut { 2.0 } else { 1.0 };
+    let border_width = if is_selected || is_cut { 2.0 } else { 1.0_f32 };
 
     let thumb_height = (thumb_size * 0.78).clamp(40.0, thumb_size.max(40.0));
     let thumb_rect = egui::Rect::from_min_max(

@@ -14,8 +14,9 @@ use crate::dual_filer::{DualFilerDialog, DualFilerState, FilerRow, PaneSide};
 use crate::ui::about_dialog::render_about_dialog;
 use crate::ui::dual_filer::DualFilerUiAction;
 use crate::file_ops::{
-    copy_bytes_to_dir, copy_file_to_dir, move_file_to_dir, move_to_recycle_bin,
-    permanently_delete_file, pick_destination_folder, rename_file, ClipboardOp, DeleteMode,
+    check_transfer_conflict, copy_bytes_to_dir, copy_entry_with_resolution, copy_file_to_dir,
+    is_same_path_ci, move_entry_with_resolution, move_to_recycle_bin, permanently_delete_file,
+    pick_destination_folder, rename_file, ClipboardOp, ConflictResolution, DeleteMode,
     FileClipboard,
 };
 use crate::fs_win::{
@@ -414,6 +415,7 @@ impl XiVaViewApp {
             .unwrap_or(0);
 
         self.selected_filtered_pos = Some(new_pos);
+        self.pending_scroll_to_selection = true;
 
         if self.detached_viewer_open {
             if let Some(detached_entry) = self.detached_entry.clone() {
@@ -488,36 +490,34 @@ impl XiVaViewApp {
             return;
         }
 
-        match clip.op {
-            ClipboardOp::Copy => match copy_file_to_dir(&clip.path, &dest_dir) {
-                Ok(dst) => {
-                    self.tree_state.invalidate_dir(&dest_dir);
-                    self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
-                    let name = dst
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&clip.display_name);
-                    self.status_message = format!("貼り付け(コピー)しました: {}", name);
-                }
-                Err(err) => self.status_message = err,
-            },
-            ClipboardOp::Cut => match move_file_to_dir(&clip.path, &dest_dir) {
-                Ok(dst) => {
-                    if let Some(src_parent) = clip.path.parent() {
-                        self.tree_state.invalidate_dir(src_parent);
-                    }
-                    self.tree_state.invalidate_dir(&dest_dir);
-                    self.clipboard = None;
-                    self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
-                    let name = dst
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&clip.display_name);
-                    self.status_message = format!("貼り付け(移動)しました: {}", name);
-                }
-                Err(err) => self.status_message = err,
-            },
+        let mode = match clip.op {
+            ClipboardOp::Copy => TransferMode::Copy,
+            ClipboardOp::Cut => TransferMode::Move,
+        };
+
+        if mode == TransferMode::Move
+            && clip
+                .path
+                .parent()
+                .is_some_and(|parent| is_same_path_ci(parent, &dest_dir))
+        {
+            self.status_message = "移動先が現在のフォルダと同じです".to_string();
+            return;
         }
+
+        if let Some(existing) = check_transfer_conflict(&clip.path, &dest_dir) {
+            self.file_dialog
+                .open_conflict(mode, clip.path, dest_dir, existing, true);
+            return;
+        }
+
+        self.execute_transfer_with_resolution(
+            mode,
+            clip.path,
+            dest_dir,
+            ConflictResolution::AutoRename,
+            true,
+        );
     }
 
     fn can_operate_selected_file(&self) -> bool {
@@ -587,6 +587,26 @@ impl XiVaViewApp {
                 }
             },
         };
+
+        if let EntrySource::File(path) = &entry.source {
+            if let Some(existing) = check_transfer_conflict(path, &dest_dir) {
+                self.file_dialog.open_conflict(
+                    TransferMode::Copy,
+                    path.clone(),
+                    dest_dir,
+                    existing,
+                    false,
+                );
+                self.status_message = format!("同名ファイルが存在するため確認中: {}", entry.name);
+                if target_viewer == Some(true) {
+                    self.detached_viewer_state.show_toast(format!(
+                        "同名ファイルあり: メインウィンドウで確認してください ({})",
+                        entry.name
+                    ));
+                }
+                return;
+            }
+        }
 
         let result = match &entry.source {
             EntrySource::File(path) => copy_file_to_dir(path, &dest_dir),
@@ -661,12 +681,53 @@ impl XiVaViewApp {
     }
 
     fn execute_transfer(&mut self, mode: TransferMode, src: PathBuf, dest_dir: PathBuf) {
+        if mode == TransferMode::Move
+            && src
+                .parent()
+                .is_some_and(|parent| is_same_path_ci(parent, &dest_dir))
+        {
+            self.file_dialog
+                .set_error("移動先が現在のフォルダと同じです".to_string());
+            return;
+        }
+
+        if let Some(existing) = check_transfer_conflict(&src, &dest_dir) {
+            self.file_dialog
+                .open_conflict(mode, src, dest_dir, existing, false);
+            return;
+        }
+
+        self.execute_transfer_with_resolution(
+            mode,
+            src,
+            dest_dir,
+            ConflictResolution::AutoRename,
+            false,
+        );
+    }
+
+    fn execute_transfer_with_resolution(
+        &mut self,
+        mode: TransferMode,
+        src: PathBuf,
+        dest_dir: PathBuf,
+        resolution: ConflictResolution,
+        from_clipboard: bool,
+    ) {
         let res = match mode {
-            TransferMode::Move => move_file_to_dir(&src, &dest_dir),
-            TransferMode::Copy => copy_file_to_dir(&src, &dest_dir),
+            TransferMode::Move => move_entry_with_resolution(&src, &dest_dir, &resolution),
+            TransferMode::Copy => copy_entry_with_resolution(&src, &dest_dir, &resolution),
         };
         match res {
-            Ok(dst) => {
+            Ok(Some(dst)) => {
+                if mode == TransferMode::Move {
+                    if let Some(src_parent) = src.parent() {
+                        self.tree_state.invalidate_dir(src_parent);
+                    }
+                    if from_clipboard {
+                        self.clipboard = None;
+                    }
+                }
                 self.tree_state.invalidate_dir(&dest_dir);
                 self.file_dialog.close();
                 let name = dst
@@ -674,24 +735,51 @@ impl XiVaViewApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_string();
+                let viewing_dest = self
+                    .current_location
+                    .as_ref()
+                    .is_some_and(|l| paths_equal_ci(l.path(), &dest_dir));
                 match mode {
                     TransferMode::Move => {
-                        self.reload_after_file_op(None, self.selected_filtered_pos);
-                        self.status_message = format!("移動しました: {} → {}", name, dest_dir.display());
+                        if viewing_dest {
+                            self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
+                        } else {
+                            self.reload_after_file_op(None, self.selected_filtered_pos);
+                        }
+                        self.status_message = if from_clipboard {
+                            format!("貼り付け(移動)しました: {}", name)
+                        } else {
+                            format!("移動しました: {} → {}", name, dest_dir.display())
+                        };
                     }
                     TransferMode::Copy => {
-                        if self
-                            .current_location
-                            .as_ref()
-                            .is_some_and(|l| l.path() == dest_dir.as_path())
-                        {
+                        if viewing_dest {
                             self.reload_after_file_op(Some(&dst), self.selected_filtered_pos);
                         }
-                        self.status_message = format!("コピーしました: {} → {}", name, dest_dir.display());
+                        self.status_message = if from_clipboard {
+                            format!("貼り付け(コピー)しました: {}", name)
+                        } else {
+                            format!("コピーしました: {} → {}", name, dest_dir.display())
+                        };
                     }
                 }
             }
-            Err(err) => self.file_dialog.set_error(err),
+            Ok(None) => {
+                let name = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.file_dialog.close();
+                self.status_message = format!("スキップしました: {}", name);
+            }
+            Err(err) => {
+                if self.file_dialog.is_open() {
+                    self.file_dialog.set_error(err);
+                } else {
+                    self.status_message = err;
+                }
+            }
         }
     }
 
@@ -747,6 +835,21 @@ impl XiVaViewApp {
                 if let Some(dest_dir) = pick_destination_folder(initial, &title) {
                     self.execute_transfer(mode, src, dest_dir);
                 }
+            }
+            FileDialogAction::ResolveConflict {
+                mode,
+                src,
+                dest_dir,
+                resolution,
+                from_clipboard,
+            } => {
+                self.execute_transfer_with_resolution(
+                    mode,
+                    src,
+                    dest_dir,
+                    resolution,
+                    from_clipboard,
+                );
             }
         }
         ctx.request_repaint();
@@ -908,10 +1011,7 @@ impl XiVaViewApp {
         }
     }
 
-    fn reveal_at(&mut self, pos: usize) {
-        let Some(entry) = self.entry_at(pos).cloned() else {
-            return;
-        };
+    fn reveal_entry_in_explorer(&mut self, entry: &MediaEntry) {
         match entry.source.as_file_path() {
             Some(path) => match reveal_in_explorer(path) {
                 Ok(()) => self.status_message = format!("Explorer で表示: {}", entry.name),
@@ -921,6 +1021,13 @@ impl XiVaViewApp {
                 self.status_message = format!("書庫内の項目は表示できません: {}", entry.name);
             }
         }
+    }
+
+    fn reveal_at(&mut self, pos: usize) {
+        let Some(entry) = self.entry_at(pos).cloned() else {
+            return;
+        };
+        self.reveal_entry_in_explorer(&entry);
     }
 
     fn toggle_favorite_path(&mut self, path: PathBuf) {
@@ -1444,14 +1551,19 @@ impl XiVaViewApp {
             }
         }
         if f7 || (key_n && ctrl && shift) {
-            if let Some(dir) = self.dual_filer.active_pane().current_folder_path() {
-                self.dual_filer.dialog = DualFilerDialog::NewFolder {
-                    side,
-                    parent_dir: dir.to_path_buf(),
-                    folder_name: String::new(),
-                    error: None,
-                    focus_requested: true,
-                };
+            if let Some(dir) = self
+                .dual_filer
+                .active_pane()
+                .current_folder_path()
+                .map(|p| p.to_path_buf())
+            {
+                match self.dual_filer.execute_new_folder_default(side, &dir) {
+                    Ok(msg) => self.status_message = msg,
+                    Err(err) => {
+                        self.dual_filer.status_message = err.clone();
+                        self.status_message = err;
+                    }
+                }
             }
         }
         if del && !ctrl {
@@ -2004,6 +2116,11 @@ impl XiVaViewApp {
                                 self.quick_copy_entry(entry, Some(false));
                             }
                         }
+                        ViewerAction::RevealInExplorer => {
+                            if let Some(entry) = entry_copy.as_ref() {
+                                self.reveal_entry_in_explorer(entry);
+                            }
+                        }
                     }
                 }
             });
@@ -2213,6 +2330,11 @@ impl XiVaViewApp {
                                         self.quick_copy_entry(entry, Some(true));
                                     }
                                 }
+                                ViewerAction::RevealInExplorer => {
+                                    if let Some(entry) = entry_copy.as_ref() {
+                                        self.reveal_entry_in_explorer(entry);
+                                    }
+                                }
                             }
                         }
                     });
@@ -2257,7 +2379,7 @@ impl XiVaViewApp {
         match self.config.app_mode {
             AppMode::Viewer => {
                 let folder = match &self.current_location {
-                    Some(BrowseLocation::Folder(p)) => Some(p.clone()),
+                    Some(BrowseLocation::Folder(p)) => Some(p.as_path()),
                     _ => None,
                 };
                 self.viewer_watcher.set_path(folder);
@@ -2270,16 +2392,8 @@ impl XiVaViewApp {
             }
             AppMode::DualFiler => {
                 self.viewer_watcher.set_path(None);
-                let left_dir = self
-                    .dual_filer
-                    .left
-                    .current_folder_path()
-                    .map(|p| p.to_path_buf());
-                let right_dir = self
-                    .dual_filer
-                    .right
-                    .current_folder_path()
-                    .map(|p| p.to_path_buf());
+                let left_dir = self.dual_filer.left.current_folder_path();
+                let right_dir = self.dual_filer.right.current_folder_path();
                 self.dual_left_watcher.set_path(left_dir);
                 self.dual_right_watcher.set_path(right_dir);
 

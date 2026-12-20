@@ -9,17 +9,24 @@
 // temporarily unused until the Dual-Pane Filer UI lands.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::archive;
-use crate::file_ops::{copy_file_to_dir, create_directory, move_file_to_dir, rename_file};
+use crate::file_ops::{
+    check_transfer_conflict, copy_entry_with_resolution, create_directory, create_unique_directory,
+    is_same_path_ci, move_entry_with_resolution, rename_file, suggest_unique_filename,
+    ConflictResolution,
+};
 use crate::fs_win::DriveInfo;
 use crate::model::{
     normalize_windows_path, sort_entries, BrowseLocation, MediaEntry, MediaKind, SortKey,
     SortOrder,
 };
 use crate::ui::viewer::ViewerState;
+
+/// Default name used when creating a new folder without a prompt dialog.
+pub const DEFAULT_NEW_FOLDER_NAME: &str = "新規フォルダ";
 
 /// Which side of the dual-pane window a pane occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,10 +267,14 @@ impl FilerPaneState {
         };
 
         let keep_expanded = self.expanded_viewer;
-        let keep_name = self
-            .cursor_row()
-            .filter(|row| !row.is_parent())
-            .map(|row| row.display_name().to_string());
+        let old_cursor_pos = self.cursor_pos;
+        let had_selection = !self.selected_rows.is_empty();
+        let keep_anchor_name = self
+            .selection_anchor
+            .and_then(|p| self.filtered_indices.get(p))
+            .and_then(|&ri| self.rows.get(ri))
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string());
         let keep_selected_names: HashSet<String> = self
             .selected_rows
             .iter()
@@ -274,19 +285,59 @@ impl FilerPaneState {
 
         let rows_before = std::mem::take(&mut self.rows);
         let filtered_before = std::mem::take(&mut self.filtered_indices);
+
+        // Candidate names in priority order: current item, then items after it
+        // (so deleting/moving selects the next item), then items before it in
+        // reverse (so deleting the last item selects the new last item).
+        let mut cursor_candidates: Vec<String> = Vec::new();
+        if let Some(cur) = old_cursor_pos.filter(|&p| p < filtered_before.len()) {
+            for &ri in &filtered_before[cur..] {
+                if let Some(row) = rows_before.get(ri).filter(|r| !r.is_parent()) {
+                    cursor_candidates.push(row.display_name().to_string());
+                }
+            }
+            for &ri in filtered_before[..cur].iter().rev() {
+                if let Some(row) = rows_before.get(ri).filter(|r| !r.is_parent()) {
+                    cursor_candidates.push(row.display_name().to_string());
+                }
+            }
+        }
+        let cursor_item_name = cursor_candidates.first().cloned();
+
         // Rebuild via navigate_to, then restore selection & view state.
         self.navigate_to(loc, false)?;
-        let _ = (rows_before, filtered_before);
 
-        if let Some(name) = keep_name {
+        let mut restored_pos: Option<usize> = None;
+        for name in &cursor_candidates {
             if let Some(pos) = self
                 .filtered_indices
                 .iter()
-                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(&name[..]))
+                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
             {
-                self.cursor_pos = Some(pos);
+                restored_pos = Some(pos);
+                break;
             }
         }
+
+        let cursor_item_disappeared = cursor_item_name.as_deref().is_some_and(|orig| {
+            restored_pos
+                .and_then(|p| self.filtered_indices.get(p))
+                .and_then(|&ri| self.rows.get(ri))
+                .map(|r| r.display_name())
+                != Some(orig)
+        });
+
+        if let Some(pos) = restored_pos {
+            self.cursor_pos = Some(pos);
+        }
+
+        self.selection_anchor = keep_anchor_name
+            .and_then(|name| {
+                self.filtered_indices
+                    .iter()
+                    .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
+            })
+            .or(restored_pos);
 
         if !keep_selected_names.is_empty() {
             self.selected_rows.clear();
@@ -299,17 +350,44 @@ impl FilerPaneState {
             }
         }
 
+        // If all previously selected items were removed (e.g. deleted or moved),
+        // select the newly focused next item so keyboard/button workflows continue smoothly.
+        if (had_selection || cursor_item_disappeared) && self.selected_rows.is_empty() {
+            if let Some(pos) = restored_pos {
+                self.select_single(pos);
+            }
+        }
+
         if keep_expanded && self.cursor_media_entry().is_some() {
             self.expanded_viewer = true;
         }
 
-        self.pending_scroll_to_cursor = false;
+        self.pending_scroll_to_cursor = cursor_item_disappeared;
         Ok(())
     }
 
     /// Re-sorts the [`FilerRow::Media`] rows in place (keeping `ParentDir`
-    /// first and `SubFolder` rows ahead of media), then re-applies the filter.
+    /// first and `SubFolder` rows ahead of media), then re-applies the filter
+    /// while preserving selection, cursor, and range-selection anchor.
     pub fn apply_sort(&mut self) {
+        let keep_cursor_name = self
+            .cursor_row()
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string());
+        let keep_anchor_name = self
+            .selection_anchor
+            .and_then(|p| self.filtered_indices.get(p))
+            .and_then(|&ri| self.rows.get(ri))
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string());
+        let keep_selected_names: HashSet<String> = self
+            .selected_rows
+            .iter()
+            .filter_map(|&ri| self.rows.get(ri))
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string())
+            .collect();
+
         let mut media: Vec<MediaEntry> = Vec::new();
         let mut rest: Vec<FilerRow> = Vec::new();
 
@@ -324,6 +402,31 @@ impl FilerPaneState {
         rest.extend(media.into_iter().map(FilerRow::Media));
         self.rows = rest;
         self.apply_filter();
+
+        self.selected_rows.clear();
+        if !keep_selected_names.is_empty() {
+            for (ri, row) in self.rows.iter().enumerate() {
+                if !row.is_parent() && keep_selected_names.contains(row.display_name()) {
+                    self.selected_rows.insert(ri);
+                }
+            }
+        }
+
+        if let Some(name) = keep_cursor_name {
+            if let Some(pos) = self
+                .filtered_indices
+                .iter()
+                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
+            {
+                self.cursor_pos = Some(pos);
+            }
+        }
+
+        self.selection_anchor = keep_anchor_name.and_then(|name| {
+            self.filtered_indices
+                .iter()
+                .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
+        });
     }
 
     /// Recomputes [`Self::filtered_indices`] from [`Self::filter_query`].
@@ -365,6 +468,9 @@ impl FilerPaneState {
         self.selected_rows.clear();
         if !matches!(self.rows.get(row_idx), Some(FilerRow::ParentDir)) {
             self.selected_rows.insert(row_idx);
+            self.selection_anchor = Some(filtered_pos);
+        } else {
+            self.selection_anchor = None;
         }
         self.cursor_pos = Some(filtered_pos);
     }
@@ -380,26 +486,51 @@ impl FilerPaneState {
         if !self.selected_rows.remove(&row_idx) {
             self.selected_rows.insert(row_idx);
         }
+        self.selection_anchor = Some(filtered_pos);
         self.cursor_pos = Some(filtered_pos);
     }
 
-    /// Extends the selection from [`Self::selection_anchor`] to `filtered_pos`.
+    /// Selects the contiguous range from [`Self::selection_anchor`] (or the
+    /// current cursor when no anchor has been set yet) to `filtered_pos`,
+    /// replacing any previous selection.
     pub fn select_range(&mut self, filtered_pos: usize) {
+        self.select_range_with_mode(filtered_pos, false);
+    }
+
+    /// Selects the contiguous range from [`Self::selection_anchor`] to
+    /// `filtered_pos`. When `additive` is `false` (Shift+click), existing
+    /// selections outside the range are cleared; when `true` (Ctrl+Shift+click),
+    /// the range is added to the existing selection.
+    pub fn select_range_with_mode(&mut self, filtered_pos: usize, additive: bool) {
         let len = self.filtered_indices.len();
         let Some(pos) = (filtered_pos < len).then_some(filtered_pos) else {
             return;
         };
 
-        let anchor = match self.selection_anchor {
-            Some(a) if a < len => a,
-            _ => pos,
-        };
-        self.selection_anchor = Some(pos);
+        let anchor = self
+            .selection_anchor
+            .filter(|&a| a < len)
+            .or_else(|| {
+                self.cursor_pos.filter(|&c| {
+                    c < len
+                        && !self
+                            .filtered_indices
+                            .get(c)
+                            .and_then(|&ri| self.rows.get(ri))
+                            .is_some_and(|r| r.is_parent())
+                })
+            })
+            .unwrap_or(pos);
+        self.selection_anchor = Some(anchor);
+
+        if !additive {
+            self.selected_rows.clear();
+        }
 
         let start = anchor.min(pos);
         let end = anchor.max(pos);
-        for pos in start..=end {
-            if let Some(&row_idx) = self.filtered_indices.get(pos) {
+        for p in start..=end {
+            if let Some(&row_idx) = self.filtered_indices.get(p) {
                 if !matches!(self.rows.get(row_idx), Some(FilerRow::ParentDir)) {
                     self.selected_rows.insert(row_idx);
                 }
@@ -542,6 +673,24 @@ impl FilerPaneState {
     }
 }
 
+/// State of a paused multi-file transfer waiting for the user to resolve a
+/// filename conflict at the destination.
+#[derive(Debug, Clone)]
+pub struct PendingTransfer {
+    pub from: PaneSide,
+    pub dest_dir: PathBuf,
+    pub is_move: bool,
+    pub remaining: VecDeque<PathBuf>,
+    pub current_src: PathBuf,
+    pub conflict_dest: PathBuf,
+    pub rename_input: String,
+    pub apply_to_all: bool,
+    pub error: Option<String>,
+    pub ok_count: usize,
+    pub skipped_count: usize,
+    pub failures: Vec<String>,
+}
+
 /// Modal dialogs owned by the Dual-Pane Filer Mode.
 #[derive(Debug, Clone)]
 pub enum DualFilerDialog {
@@ -555,14 +704,6 @@ pub enum DualFilerDialog {
         error: Option<String>,
         focus_requested: bool,
     },
-    /// New-folder dialog inside a directory.
-    NewFolder {
-        side: PaneSide,
-        parent_dir: PathBuf,
-        folder_name: String,
-        error: Option<String>,
-        focus_requested: bool,
-    },
     /// Confirmation dialog before deleting entries.
     ConfirmDelete {
         side: PaneSide,
@@ -570,6 +711,8 @@ pub enum DualFilerDialog {
         permanent: bool,
         confirm_checked: bool,
     },
+    /// Confirmation dialog when a copy/move destination already has a same-named entry.
+    ConfirmConflict(PendingTransfer),
 }
 
 /// Payload used for drag & drop between panes.
@@ -687,7 +830,9 @@ impl DualFilerState {
     /// Copies or moves `paths` from `from`'s pane into the opposite pane's
     /// current folder and refreshes both panes.
     ///
-    /// Returns a concise Japanese status summary.
+    /// When a destination file/folder with the same name already exists, pauses
+    /// the batch and opens [`DualFilerDialog::ConfirmConflict`] so the user can
+    /// choose Overwrite, Rename, or Skip.
     pub fn transfer_paths(&mut self, paths: &[PathBuf], from: PaneSide, is_move: bool) -> String {
         let Some(dest_dir) = self.pane(from.opposite()).current_folder_path() else {
             return "移動先フォルダが選択されていません".to_string();
@@ -701,36 +846,201 @@ impl DualFilerState {
             );
         }
 
-        let mut skipped_same_dir = 0usize;
-        let mut ok = 0usize;
-        let mut failures: Vec<String> = Vec::new();
+        let remaining: VecDeque<PathBuf> = paths.iter().cloned().collect();
+        self.continue_transfer_queue(from, dest_dir, is_move, remaining, None, 0, 0, Vec::new())
+    }
 
-        for path in paths {
-            if is_move {
-                let same_dir = path.parent().is_some_and(|parent| {
-                    parent
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
+    /// Continues a paused transfer after the user picks an action in
+    /// [`DualFilerDialog::ConfirmConflict`].
+    pub fn resolve_transfer_conflict(
+        &mut self,
+        resolution: ConflictResolution,
+        apply_to_all: bool,
+    ) -> String {
+        let pending = match std::mem::replace(&mut self.dialog, DualFilerDialog::None) {
+            DualFilerDialog::ConfirmConflict(p) => p,
+            other => {
+                self.dialog = other;
+                return String::new();
+            }
+        };
+
+        let PendingTransfer {
+            from,
+            dest_dir,
+            is_move,
+            remaining,
+            current_src,
+            conflict_dest,
+            rename_input,
+            apply_to_all: _,
+            error: _,
+            mut ok_count,
+            mut skipped_count,
+            failures,
+        } = pending;
+
+        let res = if is_move {
+            move_entry_with_resolution(&current_src, &dest_dir, &resolution)
+        } else {
+            copy_entry_with_resolution(&current_src, &dest_dir, &resolution)
+        };
+
+        match res {
+            Ok(Some(_)) => ok_count += 1,
+            Ok(None) => skipped_count += 1,
+            Err(err) => {
+                // Keep the conflict dialog open when the user typed an invalid or
+                // still-colliding rename target, or attempted self-overwrite.
+                self.dialog = DualFilerDialog::ConfirmConflict(PendingTransfer {
+                    from,
+                    dest_dir,
+                    is_move,
+                    remaining,
+                    current_src,
+                    conflict_dest,
+                    rename_input,
+                    apply_to_all,
+                    error: Some(err.clone()),
+                    ok_count,
+                    skipped_count,
+                    failures,
                 });
+                return err;
+            }
+        }
+
+        let batch_resolution = if apply_to_all {
+            Some(match resolution {
+                ConflictResolution::RenameTo(_) => ConflictResolution::AutoRename,
+                other => other,
+            })
+        } else {
+            None
+        };
+
+        self.continue_transfer_queue(
+            from,
+            dest_dir,
+            is_move,
+            remaining,
+            batch_resolution,
+            ok_count,
+            skipped_count,
+            failures,
+        )
+    }
+
+    /// Cancels a paused conflict transfer, refreshing panes if any earlier items
+    /// in the batch had already succeeded.
+    pub fn cancel_transfer_conflict(&mut self) -> String {
+        let pending = match std::mem::replace(&mut self.dialog, DualFilerDialog::None) {
+            DualFilerDialog::ConfirmConflict(p) => p,
+            other => {
+                self.dialog = other;
+                return String::new();
+            }
+        };
+
+        let mut failures = pending.failures;
+        if pending.ok_count > 0 {
+            for side in [pending.from, pending.from.opposite()] {
+                if let Err(err) = self.pane_mut(side).refresh() {
+                    failures.push(err);
+                }
+            }
+        }
+
+        let verb = if pending.is_move { "移動" } else { "コピー" };
+        let mut msg = if pending.ok_count > 0 {
+            format!("{} 件を{}したあと残りをキャンセルしました", pending.ok_count, verb)
+        } else {
+            format!("{}をキャンセルしました", verb)
+        };
+        if !failures.is_empty() {
+            msg.push_str(&format!(" (失敗: {} 件)", failures.len()));
+        }
+        self.status_message = msg.clone();
+        msg
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn continue_transfer_queue(
+        &mut self,
+        from: PaneSide,
+        dest_dir: PathBuf,
+        is_move: bool,
+        mut remaining: VecDeque<PathBuf>,
+        default_resolution: Option<ConflictResolution>,
+        mut ok_count: usize,
+        mut skipped_count: usize,
+        mut failures: Vec<String>,
+    ) -> String {
+        while let Some(path) = remaining.pop_front() {
+            if is_move {
+                let same_dir = path
+                    .parent()
+                    .is_some_and(|parent| is_same_path_ci(parent, &dest_dir));
                 if same_dir {
-                    skipped_same_dir += 1;
+                    skipped_count += 1;
                     continue;
                 }
             }
 
+            if let Some(conflict_dest) = check_transfer_conflict(&path, &dest_dir) {
+                if let Some(ref resolution) = default_resolution {
+                    let result = if is_move {
+                        move_entry_with_resolution(&path, &dest_dir, resolution)
+                    } else {
+                        copy_entry_with_resolution(&path, &dest_dir, resolution)
+                    };
+                    match result {
+                        Ok(Some(_)) => ok_count += 1,
+                        Ok(None) => skipped_count += 1,
+                        Err(err) => failures.push(err),
+                    }
+                    continue;
+                }
+
+                // Pause the transfer and ask the user how to resolve this conflict.
+                let suggested = suggest_unique_filename(&path, &dest_dir);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.dialog = DualFilerDialog::ConfirmConflict(PendingTransfer {
+                    from,
+                    dest_dir,
+                    is_move,
+                    remaining,
+                    current_src: path,
+                    conflict_dest,
+                    rename_input: suggested,
+                    apply_to_all: false,
+                    error: None,
+                    ok_count,
+                    skipped_count,
+                    failures,
+                });
+                let msg = format!("同名の項目が存在するため確認待ち: {}", name);
+                self.status_message = msg.clone();
+                return msg;
+            }
+
             let result = if is_move {
-                move_file_to_dir(path, &dest_dir)
+                move_entry_with_resolution(&path, &dest_dir, &ConflictResolution::AutoRename)
             } else {
-                copy_file_to_dir(path, &dest_dir)
+                copy_entry_with_resolution(&path, &dest_dir, &ConflictResolution::AutoRename)
             };
 
             match result {
-                Ok(_) => ok += 1,
+                Ok(Some(_)) => ok_count += 1,
+                Ok(None) => skipped_count += 1,
                 Err(err) => failures.push(err),
             }
         }
 
-        if ok > 0 {
+        if ok_count > 0 {
             for side in [from, from.opposite()] {
                 if let Err(err) = self.pane_mut(side).refresh() {
                     failures.push(err);
@@ -739,12 +1049,12 @@ impl DualFilerState {
         }
 
         let verb = if is_move { "移動" } else { "コピー" };
-        let mut msg = format!("{} {} 件を{}しました", if skipped_same_dir > 0 { "(重複)" } else { "" }, ok, verb).trim().to_string();
+        let mut msg = format!("{} 件を{}しました", ok_count, verb);
         if !failures.is_empty() {
             msg.push_str(&format!(" (失敗: {} 件)", failures.len()));
         }
-        if skipped_same_dir > 0 {
-            msg.push_str(&format!(" (スキップ: {} 件)", skipped_same_dir));
+        if skipped_count > 0 {
+            msg.push_str(&format!(" (スキップ: {} 件)", skipped_count));
         }
         self.status_message = msg.clone();
         msg
@@ -781,8 +1091,21 @@ impl DualFilerState {
         }
 
         if ok > 0 {
+            let active_dir = self
+                .pane(side)
+                .current_folder_path()
+                .map(|p| p.to_path_buf());
             if let Err(err) = self.pane_mut(side).refresh() {
                 failures.push(err);
+            }
+            if let Some(dir) = active_dir {
+                let opposite = side.opposite();
+                if self.pane(opposite).current_folder_path().is_some_and(|p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&dir.to_string_lossy())
+                }) {
+                    let _ = self.pane_mut(opposite).refresh();
+                }
             }
         }
 
@@ -812,6 +1135,30 @@ impl DualFilerState {
 
         if let Err(err) = self.pane_mut(side).refresh() {
             self.status_message = format!("更新失敗: {}", err);
+        } else {
+            let pane = self.pane_mut(side);
+            if let Some(pos) = pane
+                .filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(&new_name))
+            {
+                pane.select_single(pos);
+                pane.pending_scroll_to_cursor = true;
+            }
+        }
+
+        if let Some(parent) = renamed.parent() {
+            let opposite = side.opposite();
+            if self
+                .pane(opposite)
+                .current_folder_path()
+                .is_some_and(|p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&parent.to_string_lossy())
+                })
+            {
+                let _ = self.pane_mut(opposite).refresh();
+            }
         }
 
         Ok(format!("「{}」を「{}」に名前を変更しました", old_name, new_name))
@@ -833,6 +1180,51 @@ impl DualFilerState {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| created.display().to_string())
         ))
+    }
+
+    /// Immediately creates a folder named [`DEFAULT_NEW_FOLDER_NAME`] (with an
+    /// automatic numbered suffix on collision) under `parent_dir`, refreshes
+    /// the pane, and selects the newly created folder.
+    pub fn execute_new_folder_default(
+        &mut self,
+        side: PaneSide,
+        parent_dir: &Path,
+    ) -> Result<String, String> {
+        let created = create_unique_directory(parent_dir, DEFAULT_NEW_FOLDER_NAME)?;
+        let created_name = created
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| created.display().to_string());
+
+        if let Err(err) = self.pane_mut(side).refresh() {
+            self.status_message = format!("更新失敗: {}", err);
+        } else {
+            let pane = self.pane_mut(side);
+            if let Some(pos) = pane
+                .filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(&created_name))
+            {
+                pane.select_single(pos);
+                pane.pending_scroll_to_cursor = true;
+            }
+        }
+
+        let opposite = side.opposite();
+        if self
+            .pane(opposite)
+            .current_folder_path()
+            .is_some_and(|p| {
+                p.to_string_lossy()
+                    .eq_ignore_ascii_case(&parent_dir.to_string_lossy())
+            })
+        {
+            let _ = self.pane_mut(opposite).refresh();
+        }
+
+        let msg = format!("「{}」を作成しました", created_name);
+        self.status_message = msg.clone();
+        Ok(msg)
     }
 }
 
@@ -1037,17 +1429,97 @@ mod tests {
         assert!(left.root().join("photo.png").is_file());
         assert!(right.root().join("photo.png").is_file());
 
-        // Move: source disappears, destination keeps the file.
-        let moved_msg = state.transfer_selected(PaneSide::Left, true);
+        // Move when destination already has photo.png -> opens ConfirmConflict dialog.
+        let conflict_msg = state.transfer_selected(PaneSide::Left, true);
+        assert!(conflict_msg.contains("確認待ち"));
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+        assert!(left.root().join("photo.png").is_file());
+
+        // Resolving with Overwrite completes the move.
+        let moved_msg = state.resolve_transfer_conflict(ConflictResolution::Overwrite, false);
         assert!(moved_msg.contains("移動"));
-        assert!(left.root().join("photo.png").is_file() != right.root().join("photo.png").is_file());
-        // After the move the file lives only in one place (right side).
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert!(!left.root().join("photo.png").exists());
         assert!(right.root().join("photo.png").is_file());
 
         // Same-directory move is skipped gracefully instead of failing.
         state.pane_mut(PaneSide::Right).refresh().unwrap();
         let msg = state.transfer_paths(&[right.root().join("photo.png")], PaneSide::Left, true);
         assert!(msg.contains("スキップ") || msg.contains("移動"));
+    }
+
+    #[test]
+    fn transfer_conflict_overwrite_rename_skip_and_apply_all() {
+        let left = TempDirGuard::new("conflict_l");
+        let right = TempDirGuard::new("conflict_r");
+
+        fs::write(left.root().join("a.png"), b"new_a").unwrap();
+        fs::write(left.root().join("b.png"), b"new_b").unwrap();
+        fs::write(left.root().join("c.png"), b"new_c").unwrap();
+        fs::write(right.root().join("a.png"), b"old_a").unwrap();
+        fs::write(right.root().join("b.png"), b"old_b").unwrap();
+        fs::write(right.root().join("c.png"), b"old_c").unwrap();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(left.root().to_path_buf()), true)
+            .unwrap();
+        state
+            .pane_mut(PaneSide::Right)
+            .navigate_to(BrowseLocation::Folder(right.root().to_path_buf()), true)
+            .unwrap();
+
+        // Start copying all 3 conflicting files -> pauses on a.png.
+        state.transfer_paths(
+            &[
+                left.root().join("a.png"),
+                left.root().join("b.png"),
+                left.root().join("c.png"),
+            ],
+            PaneSide::Left,
+            false,
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+
+        // 1) Overwrite a.png -> pauses on b.png.
+        state.resolve_transfer_conflict(ConflictResolution::Overwrite, false);
+        assert_eq!(fs::read(right.root().join("a.png")).unwrap(), b"new_a");
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+
+        // 2) Rename b.png to custom name -> pauses on c.png.
+        state.resolve_transfer_conflict(
+            ConflictResolution::RenameTo("b_custom.png".to_string()),
+            false,
+        );
+        assert_eq!(fs::read(right.root().join("b.png")).unwrap(), b"old_b");
+        assert_eq!(
+            fs::read(right.root().join("b_custom.png")).unwrap(),
+            b"new_b"
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+
+        // 3) Skip c.png -> completes batch and closes dialog.
+        let summary = state.resolve_transfer_conflict(ConflictResolution::Skip, false);
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert_eq!(fs::read(right.root().join("c.png")).unwrap(), b"old_c");
+        assert!(summary.contains("2 件をコピー"));
+        assert!(summary.contains("スキップ: 1 件"));
+
+        // 4) Apply-to-all with RenameTo auto-renames remaining collisions.
+        state.transfer_paths(
+            &[left.root().join("a.png"), left.root().join("c.png")],
+            PaneSide::Left,
+            false,
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::ConfirmConflict(_)));
+        state.resolve_transfer_conflict(
+            ConflictResolution::RenameTo("a (1).png".to_string()),
+            true,
+        );
+        assert!(matches!(state.dialog, DualFilerDialog::None));
+        assert!(right.root().join("a (1).png").is_file());
+        assert!(right.root().join("c (1).png").is_file());
     }
 
     #[test]
@@ -1124,5 +1596,282 @@ mod tests {
 
         let paths = pane.selected_file_paths();
         assert!(paths.iter().all(|p| p.is_file()));
+    }
+
+    #[test]
+    fn select_range_shift_click_behavior() {
+        let g = TempDirGuard::new("shift_select");
+        let dir = g.root();
+
+        for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut pane = FilerPaneState::new();
+        pane.navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .expect("ナビゲーション失敗");
+
+        let pos_of = |pane: &FilerPaneState, target: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(target))
+                .expect("対象行が見つかりません")
+        };
+        let selected_names = |pane: &FilerPaneState| -> Vec<String> {
+            pane.filtered_indices
+                .iter()
+                .filter(|&&ri| pane.selected_rows.contains(&ri))
+                .filter_map(|&ri| pane.rows.get(ri).map(|r| r.display_name().to_string()))
+                .collect()
+        };
+
+        let pa = pos_of(&pane, "a.png");
+        let pb = pos_of(&pane, "b.png");
+        let pc = pos_of(&pane, "c.png");
+        let pd = pos_of(&pane, "d.png");
+        let pe = pos_of(&pane, "e.png");
+
+        // Initial Shift+click right after navigation falls back to cursor_pos (a.png).
+        pane.select_range(pc);
+        assert_eq!(selected_names(&pane), vec!["a.png", "b.png", "c.png"]);
+        assert_eq!(pane.selection_anchor, Some(pa));
+
+        // Normal click sets anchor; Shift+click selects contiguous range forward.
+        pane.select_single(pb);
+        assert_eq!(selected_names(&pane), vec!["b.png"]);
+        pane.select_range(pd);
+        assert_eq!(selected_names(&pane), vec!["b.png", "c.png", "d.png"]);
+        assert_eq!(pane.selection_anchor, Some(pb));
+
+        // Subsequent Shift+click keeps the original anchor and updates the range.
+        pane.select_range(pc);
+        assert_eq!(selected_names(&pane), vec!["b.png", "c.png"]);
+        assert_eq!(pane.selection_anchor, Some(pb));
+
+        // Backward Shift+click (target before anchor) works too.
+        pane.select_single(pd);
+        pane.select_range(pb);
+        assert_eq!(selected_names(&pane), vec!["b.png", "c.png", "d.png"]);
+        assert_eq!(pane.selection_anchor, Some(pd));
+
+        // Ctrl+click updates anchor, and Ctrl+Shift+click extends additively.
+        pane.select_single(pa);
+        pane.toggle_select(pd);
+        assert_eq!(selected_names(&pane), vec!["a.png", "d.png"]);
+        pane.select_range_with_mode(pe, true);
+        assert_eq!(selected_names(&pane), vec!["a.png", "d.png", "e.png"]);
+    }
+
+    #[test]
+    fn execute_new_folder_default_creates_and_selects_folder() {
+        let g = TempDirGuard::new("default_new_folder");
+        let dir = g.root();
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .expect("ナビゲーション失敗");
+        state
+            .pane_mut(PaneSide::Right)
+            .navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .expect("ナビゲーション失敗");
+
+        let msg1 = state
+            .execute_new_folder_default(PaneSide::Left, dir)
+            .expect("初回作成失敗");
+        assert!(msg1.contains(DEFAULT_NEW_FOLDER_NAME));
+        assert!(dir.join(DEFAULT_NEW_FOLDER_NAME).is_dir());
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some(DEFAULT_NEW_FOLDER_NAME)
+        );
+        // Opposite pane showing the same folder is refreshed as well.
+        assert!(state
+            .pane(PaneSide::Right)
+            .rows
+            .iter()
+            .any(|r| r.display_name() == DEFAULT_NEW_FOLDER_NAME));
+
+        let msg2 = state
+            .execute_new_folder_default(PaneSide::Left, dir)
+            .expect("2回目作成失敗");
+        let expected_second = format!("{} (1)", DEFAULT_NEW_FOLDER_NAME);
+        assert!(msg2.contains(&expected_second));
+        assert!(dir.join(&expected_second).is_dir());
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some(expected_second.as_str())
+        );
+    }
+
+    #[test]
+    fn execute_delete_selects_next_item_and_handles_tail() {
+        let g = TempDirGuard::new("delete_next");
+        let dir = g.root();
+
+        for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut state = DualFilerState::new();
+        state
+            .pane_mut(PaneSide::Left)
+            .navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .unwrap();
+
+        let pos_of = |pane: &FilerPaneState, name: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(name))
+                .expect("対象行が見つかりません")
+        };
+
+        // Delete middle item b.png -> next item c.png becomes focused and selected.
+        let pb = pos_of(state.pane(PaneSide::Left), "b.png");
+        state.pane_mut(PaneSide::Left).select_single(pb);
+        state.execute_delete(PaneSide::Left, &[dir.join("b.png")], true);
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some("c.png")
+        );
+        assert_eq!(
+            state.pane(PaneSide::Left).selected_file_paths(),
+            vec![dir.join("c.png")]
+        );
+
+        // Delete multiple items c.png & d.png -> next surviving item e.png is selected.
+        let pc = pos_of(state.pane(PaneSide::Left), "c.png");
+        let pd = pos_of(state.pane(PaneSide::Left), "d.png");
+        state.pane_mut(PaneSide::Left).select_single(pc);
+        state.pane_mut(PaneSide::Left).select_range(pd);
+        state.execute_delete(
+            PaneSide::Left,
+            &[dir.join("c.png"), dir.join("d.png")],
+            true,
+        );
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some("e.png")
+        );
+        assert_eq!(
+            state.pane(PaneSide::Left).selected_file_paths(),
+            vec![dir.join("e.png")]
+        );
+
+        // Delete last item e.png -> falls back to new last item a.png.
+        state.execute_delete(PaneSide::Left, &[dir.join("e.png")], true);
+        assert_eq!(
+            state
+                .pane(PaneSide::Left)
+                .cursor_row()
+                .map(|r| r.display_name()),
+            Some("a.png")
+        );
+        assert_eq!(
+            state.pane(PaneSide::Left).selected_file_paths(),
+            vec![dir.join("a.png")]
+        );
+    }
+
+    #[test]
+    fn apply_sort_preserves_selection_cursor_and_anchor() {
+        let g = TempDirGuard::new("sort_preserve");
+        let dir = g.root();
+
+        fs::write(dir.join("alpha.png"), b"1").unwrap();
+        fs::write(dir.join("beta.png"), b"12345").unwrap();
+        fs::write(dir.join("gamma.png"), b"123").unwrap();
+
+        let mut pane = FilerPaneState::new();
+        pane.navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .unwrap();
+
+        let pos_of = |pane: &FilerPaneState, name: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(name))
+                .expect("対象行が見つかりません")
+        };
+
+        let p_alpha = pos_of(&pane, "alpha.png");
+        let p_gamma = pos_of(&pane, "gamma.png");
+        pane.select_single(p_alpha);
+        pane.toggle_select(p_gamma);
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("gamma.png"));
+
+        // Reverse sort order by Name Desc.
+        pane.sort_key = SortKey::Name;
+        pane.sort_order = SortOrder::Desc;
+        pane.apply_sort();
+
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("gamma.png"));
+        let anchor_name = pane
+            .selection_anchor
+            .and_then(|p| pane.filtered_indices.get(p))
+            .and_then(|&ri| pane.rows.get(ri))
+            .map(|r| r.display_name());
+        assert_eq!(anchor_name, Some("gamma.png"));
+
+        let mut selected: Vec<String> = pane
+            .selected_file_paths()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        selected.sort();
+        assert_eq!(selected, vec!["alpha.png", "gamma.png"]);
+    }
+
+    #[test]
+    fn refresh_preserves_selection_anchor_by_name() {
+        let g = TempDirGuard::new("refresh_anchor");
+        let dir = g.root();
+
+        for name in ["b.png", "c.png", "d.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut pane = FilerPaneState::new();
+        pane.navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .unwrap();
+
+        let pos_of = |pane: &FilerPaneState, name: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(name))
+                .expect("対象行が見つかりません")
+        };
+
+        // Select b.png as anchor and Shift+select through d.png so anchor (b.png) != cursor (d.png).
+        let pb = pos_of(&pane, "b.png");
+        let pd = pos_of(&pane, "d.png");
+        pane.select_single(pb);
+        pane.select_range(pd);
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("d.png"));
+
+        // External file added above b.png shifts all indices by +1 on refresh.
+        fs::write(dir.join("a.png"), b"x").unwrap();
+        pane.refresh().unwrap();
+
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("d.png"));
+        let anchor_name = pane
+            .selection_anchor
+            .and_then(|p| pane.filtered_indices.get(p))
+            .and_then(|&ri| pane.rows.get(ri))
+            .map(|r| r.display_name());
+        assert_eq!(anchor_name, Some("b.png"));
+        assert_eq!(pane.selection_anchor, Some(pos_of(&pane, "b.png")));
     }
 }
