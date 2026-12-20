@@ -597,6 +597,13 @@ impl XiVaViewApp {
                     existing,
                     false,
                 );
+                self.status_message = format!("同名ファイルが存在するため確認中: {}", entry.name);
+                if target_viewer == Some(true) {
+                    self.detached_viewer_state.show_toast(format!(
+                        "同名ファイルあり: メインウィンドウで確認してください ({})",
+                        entry.name
+                    ));
+                }
                 return;
             }
         }
