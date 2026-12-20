@@ -269,6 +269,12 @@ impl FilerPaneState {
         let keep_expanded = self.expanded_viewer;
         let old_cursor_pos = self.cursor_pos;
         let had_selection = !self.selected_rows.is_empty();
+        let keep_anchor_name = self
+            .selection_anchor
+            .and_then(|p| self.filtered_indices.get(p))
+            .and_then(|&ri| self.rows.get(ri))
+            .filter(|r| !r.is_parent())
+            .map(|r| r.display_name().to_string());
         let keep_selected_names: HashSet<String> = self
             .selected_rows
             .iter()
@@ -323,8 +329,15 @@ impl FilerPaneState {
 
         if let Some(pos) = restored_pos {
             self.cursor_pos = Some(pos);
-            self.selection_anchor = Some(pos);
         }
+
+        self.selection_anchor = keep_anchor_name
+            .and_then(|name| {
+                self.filtered_indices
+                    .iter()
+                    .position(|&ri| self.rows.get(ri).map(|r| r.display_name()) == Some(name.as_str()))
+            })
+            .or(restored_pos);
 
         if !keep_selected_names.is_empty() {
             self.selected_rows.clear();
@@ -939,11 +952,14 @@ impl DualFilerState {
         }
 
         let verb = if pending.is_move { "移動" } else { "コピー" };
-        let msg = if pending.ok_count > 0 {
+        let mut msg = if pending.ok_count > 0 {
             format!("{} 件を{}したあと残りをキャンセルしました", pending.ok_count, verb)
         } else {
             format!("{}をキャンセルしました", verb)
         };
+        if !failures.is_empty() {
+            msg.push_str(&format!(" (失敗: {} 件)", failures.len()));
+        }
         self.status_message = msg.clone();
         msg
     }
@@ -1816,5 +1832,46 @@ mod tests {
             .collect();
         selected.sort();
         assert_eq!(selected, vec!["alpha.png", "gamma.png"]);
+    }
+
+    #[test]
+    fn refresh_preserves_selection_anchor_by_name() {
+        let g = TempDirGuard::new("refresh_anchor");
+        let dir = g.root();
+
+        for name in ["b.png", "c.png", "d.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let mut pane = FilerPaneState::new();
+        pane.navigate_to(BrowseLocation::Folder(dir.to_path_buf()), true)
+            .unwrap();
+
+        let pos_of = |pane: &FilerPaneState, name: &str| {
+            pane.filtered_indices
+                .iter()
+                .position(|&ri| pane.rows.get(ri).map(|r| r.display_name()) == Some(name))
+                .expect("対象行が見つかりません")
+        };
+
+        // Select b.png as anchor and Shift+select through d.png so anchor (b.png) != cursor (d.png).
+        let pb = pos_of(&pane, "b.png");
+        let pd = pos_of(&pane, "d.png");
+        pane.select_single(pb);
+        pane.select_range(pd);
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("d.png"));
+
+        // External file added above b.png shifts all indices by +1 on refresh.
+        fs::write(dir.join("a.png"), b"x").unwrap();
+        pane.refresh().unwrap();
+
+        assert_eq!(pane.cursor_row().map(|r| r.display_name()), Some("d.png"));
+        let anchor_name = pane
+            .selection_anchor
+            .and_then(|p| pane.filtered_indices.get(p))
+            .and_then(|&ri| pane.rows.get(ri))
+            .map(|r| r.display_name());
+        assert_eq!(anchor_name, Some("b.png"));
+        assert_eq!(pane.selection_anchor, Some(pos_of(&pane, "b.png")));
     }
 }

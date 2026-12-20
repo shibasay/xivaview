@@ -96,23 +96,29 @@ pub fn validate_new_filename(name: &str) -> Result<String, String> {
 }
 
 /// Computes a non-colliding destination path under `dest_dir` by appending
-/// `" (1)"`, `" (2)"`, ... before the extension when necessary.
-pub fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
+/// `" (1)"`, `" (2)"`, ... before the extension (for files) or at the end of
+/// the full name (for directories, so names like `v1.0` become `v1.0 (1)`).
+pub fn unique_dest_path_for(dest_dir: &Path, filename: &str, is_dir: bool) -> PathBuf {
     let candidate = dest_dir.join(filename);
     if !candidate.exists() {
         return candidate;
     }
 
-    let path = Path::new(filename);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string());
+    let (stem, ext) = if is_dir {
+        (filename.to_string(), None)
+    } else {
+        let path = Path::new(filename);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string());
+        (stem, ext)
+    };
 
     for i in 1..=10_000usize {
         let generated = match &ext {
@@ -130,6 +136,12 @@ pub fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
         None => format!("{}_{}", stem, FALLBACK_INDEX),
     };
     dest_dir.join(fallback)
+}
+
+/// Computes a non-colliding destination path under `dest_dir` by appending
+/// `" (1)"`, `" (2)"`, ... before the extension when necessary.
+pub fn unique_dest_path(dest_dir: &Path, filename: &str) -> PathBuf {
+    unique_dest_path_for(dest_dir, filename, false)
 }
 
 /// Sends `path` to the Windows Recycle Bin.
@@ -226,7 +238,7 @@ pub fn create_unique_directory(parent_dir: &Path, base_name: &str) -> Result<Pat
         ));
     }
 
-    let target = unique_dest_path(parent_dir, &validated);
+    let target = unique_dest_path_for(parent_dir, &validated, true);
 
     std::fs::create_dir(&target)
         .map(|_| target)
@@ -282,11 +294,7 @@ pub fn move_file_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> 
     }
 
     if let Some(parent) = src.parent() {
-        if parent == dest_dir
-            || parent
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
-        {
+        if is_same_path_ci(parent, dest_dir) {
             return Err("移動先が現在のフォルダと同じです".to_string());
         }
     }
@@ -655,7 +663,7 @@ pub fn copy_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String>
         .and_then(|n| n.to_str())
         .ok_or_else(|| "フォルダ名の取得に失敗しました".to_string())?;
 
-    let dst = unique_dest_path(dest_dir, dir_name);
+    let dst = unique_dest_path_for(dest_dir, dir_name, true);
     if let Err(err) = copy_dir_recursive(src, &dst) {
         let _ = std::fs::remove_dir_all(&dst);
         return Err(err);
@@ -681,11 +689,7 @@ pub fn move_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String>
     }
 
     if let Some(parent) = src.parent() {
-        if parent == dest_dir
-            || parent
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
-        {
+        if is_same_path_ci(parent, dest_dir) {
             return Err("移動先が現在のフォルダと同じです".to_string());
         }
     }
@@ -699,7 +703,7 @@ pub fn move_entry_to_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf, String>
         .and_then(|n| n.to_str())
         .ok_or_else(|| "フォルダ名の取得に失敗しました".to_string())?;
 
-    let dst = unique_dest_path(dest_dir, dir_name);
+    let dst = unique_dest_path_for(dest_dir, dir_name, true);
 
     if std::fs::rename(src, &dst).is_ok() {
         return Ok(dst);
@@ -747,7 +751,7 @@ pub fn suggest_unique_filename(src: &Path, dest_dir: &Path) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    unique_dest_path(dest_dir, base)
+    unique_dest_path_for(dest_dir, base, src.is_dir())
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(base)
@@ -1398,5 +1402,29 @@ mod tests {
             fs::read(dst_album.join("keep_sub").join("extra.png")).unwrap(),
             b"EXTRA"
         );
+    }
+
+    #[test]
+    fn dotted_directory_names_preserve_full_name_on_numbering() {
+        let g = TempDirGuard::new("dotted_dir_numbering");
+        let root = g.root();
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let created1 = create_unique_directory(&dst_dir, "v1.0").expect("初回作成失敗");
+        assert_eq!(created1.file_name().unwrap(), "v1.0");
+        let created2 = create_unique_directory(&dst_dir, "v1.0").expect("2回目作成失敗");
+        assert_eq!(created2.file_name().unwrap(), "v1.0 (1)");
+
+        let src_folder = src_dir.join("v1.0");
+        fs::create_dir_all(&src_folder).unwrap();
+        fs::write(src_folder.join("readme.txt"), b"hi").unwrap();
+
+        assert_eq!(suggest_unique_filename(&src_folder, &dst_dir), "v1.0 (2)");
+        let copied = copy_entry_to_dir(&src_folder, &dst_dir).expect("コピー失敗");
+        assert_eq!(copied.file_name().unwrap(), "v1.0 (2)");
+        assert_eq!(fs::read(copied.join("readme.txt")).unwrap(), b"hi");
     }
 }
